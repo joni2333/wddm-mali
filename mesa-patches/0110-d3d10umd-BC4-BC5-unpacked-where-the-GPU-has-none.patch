@@ -1,0 +1,378 @@
+From: T20 port <noreply@localhost>
+Subject: [PATCH] d3d10umd: BC4/BC5 unpacked where the GPU has none
+
+The Mali-G57 of the MT6789 samples BC1-BC3 but not BC4/BC5, which Direct3D
+requires; creating such a texture failed with E_OUTOFMEMORY (Unreal Engine:
+"Out of video memory trying to allocate a texture"). Keep them as R8/R8G8 and
+unpack on the way in.
+---
+diff --git a/src/gallium/frontends/d3d10umd/BcEmu.h b/src/gallium/frontends/d3d10umd/BcEmu.h
+new file mode 100644
+index 0000000..347324f
+--- /dev/null
++++ b/src/gallium/frontends/d3d10umd/BcEmu.h
+@@ -0,0 +1,94 @@
++/*
++ * BC4 and BC5 on a GPU without them (the Mali-G57 of the MT6789 has BC1 to BC3
++ * only). Direct3D 10 and later require both, and games use BC5 for normal maps;
++ * without this their creation fails with E_OUTOFMEMORY. The texture is made as
++ * R8 or R8G8 of the same size in texels and the blocks are unpacked where data
++ * comes in: initial data, UpdateSubresource and Unmap. Copies between two such
++ * textures are plain texel copies.
++ */
++#ifndef BC_EMU_H
++#define BC_EMU_H
++
++#include <stdint.h>
++#include "pipe/p_screen.h"
++#include "pipe/p_defines.h"
++#include "util/format/u_format.h"
++
++static inline enum pipe_format
++BcEmuFormat(enum pipe_format f)
++{
++   switch (f) {
++   case PIPE_FORMAT_RGTC1_UNORM: return PIPE_FORMAT_R8_UNORM;
++   case PIPE_FORMAT_RGTC1_SNORM: return PIPE_FORMAT_R8_SNORM;
++   case PIPE_FORMAT_RGTC2_UNORM: return PIPE_FORMAT_R8G8_UNORM;
++   case PIPE_FORMAT_RGTC2_SNORM: return PIPE_FORMAT_R8G8_SNORM;
++   default: return PIPE_FORMAT_NONE;
++   }
++}
++
++/* true if the format is one of the four and the GPU cannot sample it */
++static inline bool
++BcEmuNeeded(struct pipe_screen *screen, enum pipe_format f)
++{
++   return BcEmuFormat(f) != PIPE_FORMAT_NONE &&
++          !screen->is_format_supported(screen, f, PIPE_TEXTURE_2D, 0, 0,
++                                       PIPE_BIND_SAMPLER_VIEW);
++}
++
++/* one 8-byte BC4 block to 4x4 values, written 'step' bytes apart */
++static inline void
++BcEmuBlock(uint8_t *dst, unsigned dst_stride, unsigned step, const uint8_t *src,
++           unsigned w, unsigned h, bool snorm)
++{
++   int v[8];
++   uint64_t bits = 0;
++
++   if (snorm) {
++      v[0] = (int8_t)src[0];
++      v[1] = (int8_t)src[1];
++   } else {
++      v[0] = src[0];
++      v[1] = src[1];
++   }
++   const bool eight = v[0] > v[1];
++   if (snorm) {
++      if (v[0] < -127) v[0] = -127;
++      if (v[1] < -127) v[1] = -127;
++   }
++   const int n = eight ? 7 : 5;
++   for (int i = 1; i < n; i++) {
++      int s = (n - i) * v[0] + i * v[1];
++      v[i + 1] = (s >= 0 ? s + n / 2 : s - n / 2) / n;
++   }
++   if (!eight) {
++      v[6] = snorm ? -127 : 0;
++      v[7] = snorm ? 127 : 255;
++   }
++   for (int i = 0; i < 6; i++)
++      bits |= (uint64_t)src[2 + i] << (8 * i);
++   for (unsigned y = 0; y < h; y++)
++      for (unsigned x = 0; x < w; x++)
++         dst[y * dst_stride + x * step] = (uint8_t)v[(bits >> (3 * (4 * y + x))) & 7];
++}
++
++/* width x height texels of blocks at src (src_stride bytes per block row) */
++static inline void
++BcEmuUnpack(enum pipe_format bc, void *dst, unsigned dst_stride,
++            const void *src, unsigned src_stride, unsigned width, unsigned height)
++{
++   const unsigned ch = (bc == PIPE_FORMAT_RGTC2_UNORM || bc == PIPE_FORMAT_RGTC2_SNORM) ? 2 : 1;
++   const bool snorm = bc == PIPE_FORMAT_RGTC1_SNORM || bc == PIPE_FORMAT_RGTC2_SNORM;
++
++   for (unsigned by = 0; by * 4 < height; by++) {
++      const uint8_t *s = (const uint8_t *)src + (size_t)by * src_stride;
++      uint8_t *d = (uint8_t *)dst + (size_t)by * 4 * dst_stride;
++      const unsigned h = height - by * 4 < 4 ? height - by * 4 : 4;
++      for (unsigned bx = 0; bx * 4 < width; bx++) {
++         const unsigned w = width - bx * 4 < 4 ? width - bx * 4 : 4;
++         for (unsigned c = 0; c < ch; c++)
++            BcEmuBlock(d + bx * 4 * ch + c, dst_stride, ch, s + (bx * ch + c) * 8, w, h, snorm);
++      }
++   }
++}
++
++#endif
+diff --git a/src/gallium/frontends/d3d10umd/Device.cpp b/src/gallium/frontends/d3d10umd/Device.cpp
+index 343efda..2c2a7c5 100644
+--- a/src/gallium/frontends/d3d10umd/Device.cpp
++++ b/src/gallium/frontends/d3d10umd/Device.cpp
+@@ -41,6 +41,7 @@
+ #include "Shader.h"
+ #include "State.h"
+ #include "Format.h"
++#include "BcEmu.h"
+ 
+ #include "Debug.h"
+ #include "D3D11.h"
+@@ -832,6 +833,11 @@ CheckFormatSupportImpl(Device *pDevice,         // IN
+       return;
+    }
+ 
++   if (BcEmuNeeded(screen, format)) {
++      *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE;
++      return;
++   }
++
+    if (Format == DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM) {
+       /*
+        * We only need to support creation.
+diff --git a/src/gallium/frontends/d3d10umd/Resource.cpp b/src/gallium/frontends/d3d10umd/Resource.cpp
+index 0208815..dcc8799 100644
+--- a/src/gallium/frontends/d3d10umd/Resource.cpp
++++ b/src/gallium/frontends/d3d10umd/Resource.cpp
+@@ -35,6 +35,7 @@
+ #include "Video.h"
+ #include "VideoProcessor.h"
+ #include "Format.h"
++#include "BcEmu.h"
+ #include "State.h"
+ #include "Query.h"
+ 
+@@ -600,6 +601,16 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
+       templat.format = FormatTranslate(pCreateResource->Format, bindDepthStencil);
+    }
+ 
++   pResource->bc_emu = PIPE_FORMAT_NONE;
++   pResource->bc_blocks = NULL;
++   pResource->bc_write = NULL;
++   if (pCreateResource->ResourceDimension != D3D10DDIRESOURCE_BUFFER &&
++       BcEmuNeeded(screen, templat.format)) {
++      DebugPrintf("  %s unpacked by the driver\n", util_format_name(templat.format));
++      pResource->bc_emu = templat.format;
++      templat.format = BcEmuFormat(templat.format);
++   }
++
+    templat.width0     = pCreateResource->pMipInfoList[0].TexelWidth;
+    templat.height0    = pCreateResource->pMipInfoList[0].TexelHeight;
+    templat.depth0     = pCreateResource->pMipInfoList[0].TexelDepth;
+@@ -850,13 +861,17 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
+                for (int z = 0; z < box.depth; ++z) {
+                   uint8_t *dst = (uint8_t*)map + z*transfer->layer_stride;
+                   const uint8_t *src = (const uint8_t*)pInitialDataUP->pSysMem + z*pInitialDataUP->SysMemSlicePitch;
+-                  util_copy_rect(dst,
+-                                 templat.format,
+-                                 transfer->stride,
+-                                 0, 0, box.width, box.height,
+-                                 src,
+-                                 pInitialDataUP->SysMemPitch,
+-                                 0, 0);
++                  if (pResource->bc_emu != PIPE_FORMAT_NONE)
++                     BcEmuUnpack(pResource->bc_emu, dst, transfer->stride, src,
++                                 pInitialDataUP->SysMemPitch, box.width, box.height);
++                  else
++                     util_copy_rect(dst,
++                                    templat.format,
++                                    transfer->stride,
++                                    0, 0, box.width, box.height,
++                                    src,
++                                    pInitialDataUP->SysMemPitch,
++                                    0, 0);
+                }
+                pipe_texture_unmap(pipe, transfer);
+             }
+@@ -1077,6 +1092,14 @@ DestroyResource(D3D10DDI_HDEVICE hDevice,       // IN
+       }
+    }
+    free(pResource->transfers);
++   if (pResource->bc_blocks) {
++      for (UINT i = 0; i < pResource->NumSubResources; ++i)
++         free(pResource->bc_blocks[i]);
++      free(pResource->bc_blocks);
++      free(pResource->bc_write);
++      pResource->bc_blocks = NULL;
++      pResource->bc_write = NULL;
++   }
+    VideoNv12DestroyPlanes(pResource);
+    VideoNv12ZeroCopyForget(pResource);
+ 
+@@ -1184,6 +1207,28 @@ ResourceMap(D3D10DDI_HDEVICE hDevice,                                // IN
+ 
+    assert(!pResource->transfers[SubResource]);
+ 
++   if (pResource->bc_emu != PIPE_FORMAT_NONE) {
++      /* The application gets blocks of its own format; Unmap unpacks them.
++       * They are kept, so a later map sees what was written before. */
++      unsigned pitch = util_format_get_stride(pResource->bc_emu, box.width);
++      unsigned rows = util_format_get_nblocksy(pResource->bc_emu, box.height);
++      if (!pResource->bc_blocks) {
++         pResource->bc_blocks = (uint8_t **)calloc(pResource->NumSubResources, sizeof(uint8_t *));
++         pResource->bc_write = (bool *)calloc(pResource->NumSubResources, sizeof(bool));
++      }
++      if (pResource->bc_blocks && pResource->bc_write && !pResource->bc_blocks[SubResource])
++         pResource->bc_blocks[SubResource] = (uint8_t *)calloc((size_t)pitch * rows, box.depth);
++      if (!pResource->bc_blocks || !pResource->bc_write || !pResource->bc_blocks[SubResource]) {
++         SetError(hDevice, E_OUTOFMEMORY);
++         return;
++      }
++      pResource->bc_write[SubResource] = (usage & PIPE_MAP_WRITE) != 0;
++      pMappedSubResource->pData = pResource->bc_blocks[SubResource];
++      pMappedSubResource->RowPitch = pitch;
++      pMappedSubResource->DepthPitch = pitch * rows;
++      return;
++   }
++
+    void *map;
+    if (pResource->buffer) {
+       map = pipe->buffer_map(pipe,
+@@ -1240,6 +1285,30 @@ ResourceUnmap(D3D10DDI_HDEVICE hDevice,      // IN
+ 
+    assert(SubResource < pResource->NumSubResources);
+ 
++   if (pResource->bc_emu != PIPE_FORMAT_NONE) {
++      if (!pResource->bc_write || !pResource->bc_write[SubResource])
++         return;
++      pResource->bc_write[SubResource] = false;
++
++      unsigned level;
++      struct pipe_box box;
++      subResourceBox(pResource->resource, SubResource, &level, &box);
++      unsigned pitch = util_format_get_stride(pResource->bc_emu, box.width);
++      unsigned rows = util_format_get_nblocksy(pResource->bc_emu, box.height);
++      struct pipe_transfer *transfer;
++      uint8_t *map = (uint8_t *)pipe->texture_map(pipe, pResource->resource, level,
++                                                  PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE,
++                                                  &box, &transfer);
++      if (map) {
++         for (int z = 0; z < box.depth; ++z)
++            BcEmuUnpack(pResource->bc_emu, map + z * transfer->layer_stride, transfer->stride,
++                        pResource->bc_blocks[SubResource] + (size_t)z * pitch * rows, pitch,
++                        box.width, box.height);
++         pipe_texture_unmap(pipe, transfer);
++      }
++      return;
++   }
++
+    if (pResource->transfers[SubResource]) {
+       if (pResource->buffer) {
+          pipe_buffer_unmap(pipe, pResource->transfers[SubResource]);
+@@ -1392,6 +1461,11 @@ ResourceCopy(D3D10DDI_HDEVICE hDevice,          // IN
+    assert(dst_resource->last_level == src_resource->last_level);
+    assert(dst_resource->array_size == src_resource->array_size);
+ 
++   if (pDstResource->bc_emu != pSrcResource->bc_emu) {
++      DebugPrintf("%s: unpacked BC4/BC5 copied to or from another format: skipped\n", __func__);
++      return;
++   }
++
+    compatible = areResourcesCompatible(src_resource, dst_resource) ||
+                 areResourcesBitIdentical(src_resource, dst_resource);
+ 
+@@ -1487,6 +1561,18 @@ ResourceCopyRegion(D3D10DDI_HDEVICE hDevice,                // IN
+       src_box.depth  = u_minify(src_resource->depth0,  src_level);
+    }
+ 
++   if (pDstResource->bc_emu != pSrcResource->bc_emu) {
++      DebugPrintf("%s: unpacked BC4/BC5 copied to or from another format: skipped\n", __func__);
++      return;
++   }
++   if (pSrcResource->bc_emu != PIPE_FORMAT_NONE) {
++      /* a box in whole blocks reaches past the edge of the small levels */
++      int w = u_minify(src_resource->width0, src_level);
++      int h = u_minify(src_resource->height0, src_level);
++      src_box.width = MIN2(src_box.width, w - src_box.x);
++      src_box.height = MIN2(src_box.height, h - src_box.y);
++   }
++
+    /* NV12 with a source box: the box is in luma rows; the chroma rows of
+     * the same area are half as many, below the luma (CreateResource). */
+    if (pDstResource->nv12)
+@@ -1682,6 +1768,13 @@ ResourceUpdateSubResourceUP(D3D10DDI_HDEVICE hDevice,                // IN
+       subResourceBox(dst_resource, DstSubResource, &level, &box);
+    }
+ 
++   if (pDstResource->bc_emu != PIPE_FORMAT_NONE) {
++      int w = u_minify(dst_resource->width0, level);
++      int h = u_minify(dst_resource->height0, level);
++      box.width = MIN2(box.width, w - box.x);
++      box.height = MIN2(box.height, h - box.y);
++   }
++
+    struct pipe_transfer *transfer;
+    void *map;
+    if (pDstResource->buffer) {
+@@ -1706,13 +1799,17 @@ ResourceUpdateSubResourceUP(D3D10DDI_HDEVICE hDevice,                // IN
+       for (int z = 0; z < box.depth; ++z) {
+          uint8_t *dst = (uint8_t*)map + z*transfer->layer_stride;
+          const uint8_t *src = (const uint8_t*)pSysMemUP + z*DepthPitch;
+-         util_copy_rect(dst,
+-                        dst_resource->format,
+-                        transfer->stride,
+-                        0, 0, box.width, box.height,
+-                        src,
+-                        RowPitch,
+-                        0, 0);
++         if (pDstResource->bc_emu != PIPE_FORMAT_NONE)
++            BcEmuUnpack(pDstResource->bc_emu, dst, transfer->stride, src, RowPitch,
++                        box.width, box.height);
++         else
++            util_copy_rect(dst,
++                           dst_resource->format,
++                           transfer->stride,
++                           0, 0, box.width, box.height,
++                           src,
++                           RowPitch,
++                           0, 0);
+       }
+       if (pDstResource->buffer) {
+          pipe_buffer_unmap(pipe, transfer);
+diff --git a/src/gallium/frontends/d3d10umd/Shader.cpp b/src/gallium/frontends/d3d10umd/Shader.cpp
+index 7eab4f3..b69db1c 100644
+--- a/src/gallium/frontends/d3d10umd/Shader.cpp
++++ b/src/gallium/frontends/d3d10umd/Shader.cpp
+@@ -38,6 +38,7 @@
+ 
+ #include "Debug.h"
+ #include "Format.h"
++#include "BcEmu.h"
+ #include "VideoProcessor.h"
+ 
+ #include "tgsi/tgsi_ureg.h"
+@@ -1316,6 +1317,8 @@ CreateShaderResourceView(
+    memset(&desc, 0, sizeof desc);
+    resource = CastPipeResource(pCreateSRView->hDrvResource);
+    format = FormatTranslate(pCreateSRView->Format, false);
++   if (BcEmuNeeded(CastPipeContext(hDevice)->screen, format))
++      format = BcEmuFormat(format);
+ 
+    u_sampler_view_default_template(&desc,
+                                    resource,
+@@ -1408,6 +1411,8 @@ CreateShaderResourceView1(
+    memset(&desc, 0, sizeof desc);
+    resource = CastPipeResource(pCreateSRView->hDrvResource);
+    format = FormatTranslate(pCreateSRView->Format, false);
++   if (BcEmuNeeded(CastPipeContext(hDevice)->screen, format))
++      format = BcEmuFormat(format);
+ 
+    /* NV12: R8_UNORM is the luma plane, R8G8_UNORM the chroma plane, each
+     * a texture made at the texture's first view, an alias of the texture's
+diff --git a/src/gallium/frontends/d3d10umd/State.h b/src/gallium/frontends/d3d10umd/State.h
+index 5b0be1c..b748ac7 100644
+--- a/src/gallium/frontends/d3d10umd/State.h
++++ b/src/gallium/frontends/d3d10umd/State.h
+@@ -363,6 +363,12 @@ struct Resource
+     * out (Video.cpp). DXGI_FORMAT_P010 the same with R16_UNORM (p010):
+     * everything said of NV12 holds for it, with 16-bit samples, R16 and
+     * R16G16 plane views, and no zero copy (the decoder writes NV15). */
++   /* BC4 or BC5 kept as R8 or R8G8 (BcEmu.h): the format the application
++    * sees, PIPE_FORMAT_NONE otherwise; per subresource the blocks handed out
++    * by a map, and whether that map writes. */
++   enum pipe_format bc_emu;
++   uint8_t **bc_blocks;
++   bool *bc_write;
+    bool nv12;
+    bool p010;
+    unsigned nv12_luma_height;
