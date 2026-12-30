@@ -1,0 +1,832 @@
+From: T20 port <noreply@localhost>
+Subject: [PATCH] d3d10umd: geometry shaders on a screen without the stage
+
+Creating one failed with E_OUTOFMEMORY, which engines treat as fatal. Create
+the object instead and leave out draws that use it, except for the common one
+that only picks the slice of a volume or array target (Unreal Engine 4 builds
+its colour grading table that way, and the scene stays black without it):
+draw once per slice with a copy of the vertex shader that drops the triangles
+of all other slices.
+---
+diff --git a/src/gallium/frontends/d3d10umd/Device.cpp b/src/gallium/frontends/d3d10umd/Device.cpp
+index 2c2a7c5..6f6f1f6 100644
+--- a/src/gallium/frontends/d3d10umd/Device.cpp
++++ b/src/gallium/frontends/d3d10umd/Device.cpp
+@@ -223,8 +223,8 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
+                      screen->shader_caps[MESA_SHADER_GEOMETRY].max_instructions > 0 &&
+                      !debug_get_bool_option("D3D10UMD_NO_GS", false);
+    if (!pDevice->has_gs)
+-      DebugPrintf("CreateDevice: %s has no geometry shaders; geometry shader and "
+-                  "stream output creation will fail with E_OUTOFMEMORY\n",
++      DebugPrintf("CreateDevice: %s has no geometry shaders; draws with a geometry "
++                  "shader or stream output are left out, except layer selection\n",
+                   screen->get_name(screen));
+ 
+    pDevice->empty_vs = CreateEmptyShader(pDevice, MESA_SHADER_VERTEX);
+diff --git a/src/gallium/frontends/d3d10umd/Draw.cpp b/src/gallium/frontends/d3d10umd/Draw.cpp
+index 4826704..1bb7748 100644
+--- a/src/gallium/frontends/d3d10umd/Draw.cpp
++++ b/src/gallium/frontends/d3d10umd/Draw.cpp
+@@ -39,6 +39,7 @@
+ #include "Debug.h"
+ 
+ #include "util/u_debug.h"
++#include "tgsi/tgsi_parse.h"
+ #include "util/u_draw.h"
+ #include "util/u_memory.h"
+ 
+@@ -150,6 +151,121 @@ SkipDrawForGs(Device *pDevice, const char *what)
+ }
+ 
+ 
++/* The vertex shader that draws one slice of the bound layer selection. */
++static void *
++LayerVsState(Device *pDevice, Shader *vs)
++{
++   struct pipe_context *pipe = pDevice->pipe;
++   const struct layer_gs *gs = &pDevice->layer_gs;
++
++   if (vs->layer_key.valid && vs->layer_key.position_reg == gs->position_reg &&
++       vs->layer_key.layer_reg == gs->layer_reg &&
++       vs->layer_key.layer_comp == gs->layer_comp)
++      return vs->layer_handle;
++
++   if (vs->layer_handle)
++      pipe->delete_vs_state(pipe, vs->layer_handle);
++   if (vs->layer_tokens)
++      tgsi_free_tokens(vs->layer_tokens);
++   vs->layer_handle = NULL;
++   vs->layer_key = *gs;
++   vs->layer_tokens = LayerVsTokens(vs->state.tokens, vs->output_mapping, gs);
++   if (vs->layer_tokens) {
++      struct pipe_shader_state state = vs->state;
++
++      state.tokens = vs->layer_tokens;
++      vs->layer_handle = pipe->create_vs_state(pipe, &state);
++   }
++   DebugPrintf("layered draw: vertex shader copy %s\n",
++               vs->layer_handle ? "made" : "could not be made, draws are skipped");
++   return vs->layer_handle;
++}
++
++
++/* The slices a view selects, never more than the resource has. */
++static unsigned
++ViewLayers(const struct pipe_surface *surf)
++{
++   const struct pipe_resource *tex = surf->texture;
++   unsigned total = tex->target == PIPE_TEXTURE_3D
++                       ? u_minify(tex->depth0, surf->level)
++                       : tex->array_size;
++
++   if (surf->first_layer >= total)
++      return 1;
++   if (surf->last_layer < surf->first_layer || surf->last_layer >= total)
++      return total - surf->first_layer;
++   return surf->last_layer - surf->first_layer + 1;
++}
++
++
++static void
++SelectLayer(struct pipe_surface *surf, unsigned layer)
++{
++   if (!surf->texture)
++      return;
++   unsigned n = ViewLayers(surf);
++   unsigned z = surf->first_layer + (layer < n ? layer : n - 1);
++
++   surf->first_layer = z;
++   surf->last_layer = z;
++}
++
++
++/*
++ * Make a draw.  With a layer selecting geometry shader bound it is made once
++ * per slice of the target, each time with only that slice bound and with a
++ * vertex shader that drops the triangles of all other slices.
++ */
++template <typename DrawFn>
++static void
++EachLayer(Device *pDevice, DrawFn draw)
++{
++   if (pDevice->has_gs || !pDevice->layer_gs.valid) {
++      draw();
++      return;
++   }
++
++   struct pipe_context *pipe = pDevice->pipe;
++   Shader *vs = pDevice->bound_vs;
++   const struct pipe_surface *target =
++      pDevice->fb.nr_cbufs && pDevice->fb.cbufs[0].texture ? &pDevice->fb.cbufs[0]
++                                                            : &pDevice->fb.zsbuf;
++   void *variant = vs && vs->state.tokens ? LayerVsState(pDevice, vs) : NULL;
++
++   if (!variant || !target->texture)
++      return;
++
++   unsigned layers = ViewLayers(target);
++   static volatile LONG logged = 0;
++   if (InterlockedIncrement(&logged) <= 4)
++      DebugPrintf("layered draw: %u slices, one after the other\n", layers);
++
++   pipe->bind_vs_state(pipe, variant);
++   for (unsigned layer = 0; layer < layers; ++layer) {
++      struct pipe_framebuffer_state fb = pDevice->fb;
++      uint32_t slice[4] = {layer, 0, 0, 0};
++      struct pipe_constant_buffer cb;
++
++      for (unsigned i = 0; i < fb.nr_cbufs; ++i)
++         SelectLayer(&fb.cbufs[i], layer);
++      SelectLayer(&fb.zsbuf, layer);
++      pipe->set_framebuffer_state(pipe, &fb);
++
++      memset(&cb, 0, sizeof cb);
++      cb.user_buffer = slice;
++      cb.buffer_size = sizeof slice;
++      pipe->set_constant_buffer(pipe, MESA_SHADER_VERTEX,
++                                LAYER_EMU_CONSTANT_SLOT, &cb);
++      draw();
++   }
++   pipe->set_constant_buffer(pipe, MESA_SHADER_VERTEX,
++                             LAYER_EMU_CONSTANT_SLOT, NULL);
++   pipe->set_framebuffer_state(pipe, &pDevice->fb);
++   pipe->bind_vs_state(pipe, vs->handle);
++}
++
++
+ /* The parameters of the first draws of a process, to the file log: which
+  * draw a missing primitive was, without a debugger. */
+ static void
+@@ -215,10 +331,12 @@ Draw(D3D10DDI_HDEVICE hDevice,   // IN
+    ResolveState(pDevice);
+ 
+    assert(pDevice->primitive < MESA_PRIM_COUNT);
+-   util_draw_arrays(pDevice->pipe,
+-                    pDevice->primitive,
+-                    StartVertexLocation,
+-                    VertexCount);
++   EachLayer(pDevice, [&] {
++      util_draw_arrays(pDevice->pipe,
++                       pDevice->primitive,
++                       StartVertexLocation,
++                       VertexCount);
++   });
+ }
+ 
+ 
+@@ -273,7 +391,9 @@ DrawIndexed(D3D10DDI_HDEVICE hDevice,  // IN
+    info.primitive_restart = true;
+    info.restart_index = restart_index;
+ 
+-   pDevice->pipe->draw_vbo(pDevice->pipe, &info, 0, NULL, &draw, 1);
++   EachLayer(pDevice, [&] {
++      pDevice->pipe->draw_vbo(pDevice->pipe, &info, 0, NULL, &draw, 1);
++   });
+ 
+    if (null_ib) {
+       pipe_resource_reference(&null_ib, NULL);
+@@ -313,12 +433,14 @@ DrawInstanced(D3D10DDI_HDEVICE hDevice,      // IN
+    ResolveState(pDevice);
+ 
+    assert(pDevice->primitive < MESA_PRIM_COUNT);
+-   util_draw_arrays_instanced(pDevice->pipe,
+-                              pDevice->primitive,
+-                              StartVertexLocation,
+-                              VertexCountPerInstance,
+-                              StartInstanceLocation,
+-                              InstanceCount);
++   EachLayer(pDevice, [&] {
++      util_draw_arrays_instanced(pDevice->pipe,
++                                 pDevice->primitive,
++                                 StartVertexLocation,
++                                 VertexCountPerInstance,
++                                 StartInstanceLocation,
++                                 InstanceCount);
++   });
+ }
+ 
+ 
+@@ -382,7 +504,9 @@ DrawIndexedInstanced(D3D10DDI_HDEVICE hDevice,   // IN
+    info.primitive_restart = true;
+    info.restart_index = restart_index;
+ 
+-   pDevice->pipe->draw_vbo(pDevice->pipe, &info, 0, NULL, &draw, 1);
++   EachLayer(pDevice, [&] {
++      pDevice->pipe->draw_vbo(pDevice->pipe, &info, 0, NULL, &draw, 1);
++   });
+ 
+    if (null_ib) {
+       pipe_resource_reference(&null_ib, NULL);
+@@ -575,7 +699,9 @@ DrawInstancedIndirect(D3D10DDI_HDEVICE hDevice,            // IN
+    /* Not read for an indirect draw; zeroed as glMultiDrawArraysIndirect's. */
+    memset(&draw, 0, sizeof draw);
+ 
+-   pDevice->pipe->draw_vbo(pDevice->pipe, &info, 0, &indirect, &draw, 1);
++   EachLayer(pDevice, [&] {
++      pDevice->pipe->draw_vbo(pDevice->pipe, &info, 0, &indirect, &draw, 1);
++   });
+ }
+ 
+ void APIENTRY
+@@ -622,5 +748,7 @@ DrawIndexedInstancedIndirect(D3D10DDI_HDEVICE hDevice,            // IN
+    indirect.draw_count = 1;
+    memset(&draw, 0, sizeof draw);
+ 
+-   pDevice->pipe->draw_vbo(pDevice->pipe, &info, 0, &indirect, &draw, 1);
++   EachLayer(pDevice, [&] {
++      pDevice->pipe->draw_vbo(pDevice->pipe, &info, 0, &indirect, &draw, 1);
++   });
+ }
+diff --git a/src/gallium/frontends/d3d10umd/LayerEmu.c b/src/gallium/frontends/d3d10umd/LayerEmu.c
+new file mode 100644
+index 0000000..b147ccd
+--- /dev/null
++++ b/src/gallium/frontends/d3d10umd/LayerEmu.c
+@@ -0,0 +1,359 @@
++/*
++ * Copyright 2026 the wddm-mali contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Layered rendering without a geometry shader stage, see LayerEmu.h.
++ */
++
++#include <string.h>
++
++#include "LayerEmu.h"
++
++#include "tgsi/tgsi_parse.h"
++#include "tgsi/tgsi_scan.h"
++#include "tgsi/tgsi_transform.h"
++#include "util/u_math.h"
++
++#define LAYER_MAX_REGS 32
++
++struct gs_state {
++   /* where each component of each output of the current vertex comes from */
++   struct {
++      bool written;
++      unsigned vertex, reg, comp;
++   } out[LAYER_MAX_REGS][4];
++   int position_reg;
++   int layer_out_reg, layer_out_comp;
++   int layer_src_reg, layer_src_comp;
++   unsigned emits;
++};
++
++static bool
++gs_mov(struct gs_state *s, const struct Shader_opcode *op)
++{
++   const struct Shader_dst_operand *dst = &op->dst[0];
++   const struct Shader_src_operand *src = &op->src[0];
++   unsigned mask = dst->mask >> D3D10_SB_OPERAND_4_COMPONENT_MASK_SHIFT;
++
++   if (op->saturate ||
++       dst->base.type != D3D10_SB_OPERAND_TYPE_OUTPUT ||
++       dst->base.index_dim != 1 ||
++       dst->base.index[0].index_rep != D3D10_SB_OPERAND_INDEX_IMMEDIATE32 ||
++       dst->base.index[0].imm >= LAYER_MAX_REGS)
++      return false;
++
++   if (src->modifier != D3D10_SB_OPERAND_MODIFIER_NONE ||
++       src->base.type != D3D10_SB_OPERAND_TYPE_INPUT ||
++       src->base.index_dim != 2 ||
++       src->base.index[0].index_rep != D3D10_SB_OPERAND_INDEX_IMMEDIATE32 ||
++       src->base.index[1].index_rep != D3D10_SB_OPERAND_INDEX_IMMEDIATE32 ||
++       src->base.index[0].imm >= 3 ||
++       src->base.index[1].imm >= LAYER_MAX_REGS)
++      return false;
++
++   for (unsigned c = 0; c < 4; ++c) {
++      if (!(mask & (1u << c)))
++         continue;
++      s->out[dst->base.index[0].imm][c].written = true;
++      s->out[dst->base.index[0].imm][c].vertex = src->base.index[0].imm;
++      s->out[dst->base.index[0].imm][c].reg = src->base.index[1].imm;
++      s->out[dst->base.index[0].imm][c].comp = src->swizzle[c];
++   }
++   return true;
++}
++
++/* Vertex n of the triangle has to be input vertex n, register for register:
++ * then leaving the shader out changes nothing but the slice. */
++static bool
++gs_emit(struct gs_state *s)
++{
++   if (s->emits >= 3 || s->position_reg < 0 || s->layer_out_reg < 0)
++      return false;
++
++   for (unsigned r = 0; r < LAYER_MAX_REGS; ++r) {
++      for (unsigned c = 0; c < 4; ++c) {
++         if ((int)r == s->layer_out_reg && (int)c == s->layer_out_comp) {
++            if (!s->out[r][c].written)
++               return false;
++            if (s->emits == 0) {
++               s->layer_src_reg = s->out[r][c].reg;
++               s->layer_src_comp = s->out[r][c].comp;
++            } else if (s->layer_src_reg != (int)s->out[r][c].reg ||
++                       s->layer_src_comp != (int)s->out[r][c].comp) {
++               return false;
++            }
++         } else if (s->out[r][c].written &&
++                    (s->out[r][c].vertex != s->emits ||
++                     s->out[r][c].reg != r || s->out[r][c].comp != c)) {
++            return false;
++         }
++      }
++   }
++   if (!s->out[s->position_reg][3].written)
++      return false;
++
++   memset(s->out, 0, sizeof s->out);
++   s->emits++;
++   return true;
++}
++
++bool
++LayerGsAnalyze(const unsigned *code, struct layer_gs *gs)
++{
++   struct Shader_parser parser;
++   struct Shader_opcode op;
++   struct gs_state s;
++   bool ok = true, triangles = false, strip = false;
++
++   memset(gs, 0, sizeof *gs);
++   memset(&s, 0, sizeof s);
++   s.position_reg = s.layer_out_reg = -1;
++
++   if (!code)
++      return false;
++   Shader_parse_init(&parser, code);
++   if (parser.header.type != D3D10_SB_GEOMETRY_SHADER)
++      return false;
++
++   while (ok && Shader_parse_opcode(&parser, &op)) {
++      switch (op.type) {
++      case D3D10_SB_OPCODE_DCL_GS_INPUT_PRIMITIVE:
++         triangles = op.specific.dcl_gs_input_primitive == D3D10_SB_PRIMITIVE_TRIANGLE;
++         break;
++      case D3D10_SB_OPCODE_DCL_GS_OUTPUT_PRIMITIVE_TOPOLOGY:
++         strip = op.specific.dcl_gs_output_primitive_topology ==
++                 D3D10_SB_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
++         break;
++      case D3D10_SB_OPCODE_DCL_OUTPUT_SIV: {
++         unsigned reg = op.dst[0].base.index[0].imm;
++         unsigned mask = op.dst[0].mask >> D3D10_SB_OPERAND_4_COMPONENT_MASK_SHIFT;
++
++         if (reg >= LAYER_MAX_REGS)
++            ok = false;
++         else if (op.dcl_siv_name == D3D10_SB_NAME_POSITION)
++            s.position_reg = reg;
++         else if (op.dcl_siv_name == D3D10_SB_NAME_RENDER_TARGET_ARRAY_INDEX &&
++                  mask && !(mask & (mask - 1))) {
++            s.layer_out_reg = reg;
++            s.layer_out_comp = ffs(mask) - 1;
++         } else
++            ok = false;
++         break;
++      }
++      case D3D10_SB_OPCODE_DCL_OUTPUT_SGV:
++      case D3D11_SB_OPCODE_DCL_GS_INSTANCE_COUNT:
++         ok = false;
++         break;
++      case D3D10_SB_OPCODE_DCL_OUTPUT:
++      case D3D10_SB_OPCODE_DCL_INPUT:
++      case D3D10_SB_OPCODE_DCL_INPUT_SIV:
++      case D3D10_SB_OPCODE_DCL_INPUT_SGV:
++      case D3D10_SB_OPCODE_DCL_TEMPS:
++      case D3D10_SB_OPCODE_DCL_GLOBAL_FLAGS:
++      case D3D10_SB_OPCODE_DCL_CONSTANT_BUFFER:
++      case D3D10_SB_OPCODE_DCL_RESOURCE:
++      case D3D10_SB_OPCODE_DCL_SAMPLER:
++      case D3D10_SB_OPCODE_DCL_MAX_OUTPUT_VERTEX_COUNT:
++      case D3D11_SB_OPCODE_DCL_STREAM:
++      case D3D10_SB_OPCODE_NOP:
++      case D3D10_SB_OPCODE_RET:
++      case D3D10_SB_OPCODE_CUT:
++      case D3D11_SB_OPCODE_CUT_STREAM:
++         break;
++      case D3D10_SB_OPCODE_MOV:
++         ok = gs_mov(&s, &op);
++         break;
++      case D3D10_SB_OPCODE_EMIT:
++      case D3D10_SB_OPCODE_EMITTHENCUT:
++      case D3D11_SB_OPCODE_EMIT_STREAM:
++      case D3D11_SB_OPCODE_EMITTHENCUT_STREAM:
++         ok = gs_emit(&s);
++         break;
++      default:
++         ok = false;
++         break;
++      }
++      Shader_opcode_free(&op);
++   }
++
++   if (!ok || !triangles || !strip || s.emits != 3)
++      return false;
++
++   gs->valid = true;
++   gs->position_reg = s.position_reg;
++   gs->layer_reg = s.layer_src_reg;
++   gs->layer_comp = s.layer_src_comp;
++   return true;
++}
++
++
++struct layer_vs {
++   struct tgsi_transform_context base;
++   unsigned position, layer;   /* TGSI output indices */
++   unsigned layer_comp, layer_mask;
++   unsigned temp;              /* position, layer, comparison */
++   unsigned immediate;         /* index of the zero immediate */
++   bool failed;
++};
++
++static void
++vs_prolog(struct tgsi_transform_context *base)
++{
++   struct layer_vs *ctx = (struct layer_vs *)base;
++   struct tgsi_full_declaration decl;
++
++   tgsi_transform_temps_decl(base, ctx->temp, ctx->temp + 2);
++
++   decl = tgsi_default_full_declaration();
++   decl.Declaration.File = TGSI_FILE_CONSTANT;
++   decl.Declaration.Dimension = 1;
++   decl.Dim.Index2D = LAYER_EMU_CONSTANT_SLOT;
++   decl.Range.First = decl.Range.Last = 0;
++   base->emit_declaration(base, &decl);
++
++   tgsi_transform_immediate_decl(base, 0.0f, 0.0f, 0.0f, 0.0f);
++}
++
++static void
++vs_instruction(struct tgsi_transform_context *base,
++               struct tgsi_full_instruction *inst)
++{
++   struct layer_vs *ctx = (struct layer_vs *)base;
++
++   if (inst->Instruction.Opcode == TGSI_OPCODE_BGNSUB)
++      ctx->failed = true;
++
++   for (unsigned i = 0; i < inst->Instruction.NumDstRegs; ++i) {
++      struct tgsi_full_dst_register *dst = &inst->Dst[i];
++
++      if (dst->Register.File != TGSI_FILE_OUTPUT)
++         continue;
++      if (dst->Register.Indirect) {
++         ctx->failed = true;
++      } else if (dst->Register.Index == (int)ctx->position) {
++         dst->Register.File = TGSI_FILE_TEMPORARY;
++         dst->Register.Index = ctx->temp;
++      } else if (dst->Register.Index == (int)ctx->layer) {
++         dst->Register.File = TGSI_FILE_TEMPORARY;
++         dst->Register.Index = ctx->temp + 1;
++      }
++   }
++   base->emit_instruction(base, inst);
++}
++
++static void
++set_src(struct tgsi_full_instruction *inst, unsigned i, unsigned file,
++        unsigned index, unsigned x, unsigned y, unsigned z, unsigned w)
++{
++   inst->Src[i].Register.File = file;
++   inst->Src[i].Register.Index = index;
++   inst->Src[i].Register.SwizzleX = x;
++   inst->Src[i].Register.SwizzleY = y;
++   inst->Src[i].Register.SwizzleZ = z;
++   inst->Src[i].Register.SwizzleW = w;
++}
++
++static struct tgsi_full_instruction
++new_instruction(unsigned opcode, unsigned num_src, unsigned file,
++                unsigned index, unsigned writemask)
++{
++   struct tgsi_full_instruction inst = tgsi_default_full_instruction();
++
++   inst.Instruction.Opcode = opcode;
++   inst.Instruction.NumDstRegs = 1;
++   inst.Instruction.NumSrcRegs = num_src;
++   inst.Dst[0].Register.File = file;
++   inst.Dst[0].Register.Index = index;
++   inst.Dst[0].Register.WriteMask = writemask;
++   return inst;
++}
++
++static void
++vs_epilog(struct tgsi_transform_context *base)
++{
++   struct layer_vs *ctx = (struct layer_vs *)base;
++   struct tgsi_full_instruction inst;
++   const unsigned c = ctx->layer_comp;
++
++   inst = new_instruction(TGSI_OPCODE_MOV, 1, TGSI_FILE_OUTPUT, ctx->layer,
++                          ctx->layer_mask);
++   set_src(&inst, 0, TGSI_FILE_TEMPORARY, ctx->temp + 1, 0, 1, 2, 3);
++   base->emit_instruction(base, &inst);
++
++   /* cmp.x = (layer == slice being drawn) */
++   inst = new_instruction(TGSI_OPCODE_USEQ, 2, TGSI_FILE_TEMPORARY,
++                          ctx->temp + 2, TGSI_WRITEMASK_X);
++   set_src(&inst, 0, TGSI_FILE_TEMPORARY, ctx->temp + 1, c, c, c, c);
++   set_src(&inst, 1, TGSI_FILE_CONSTANT, 0, 0, 0, 0, 0);
++   inst.Src[1].Register.Dimension = 1;
++   inst.Src[1].Dimension.Index = LAYER_EMU_CONSTANT_SLOT;
++   base->emit_instruction(base, &inst);
++
++   /* Another slice: all three corners at (0,0,0,0), nothing to rasterize. */
++   inst = new_instruction(TGSI_OPCODE_UCMP, 3, TGSI_FILE_OUTPUT, ctx->position,
++                          TGSI_WRITEMASK_XYZW);
++   set_src(&inst, 0, TGSI_FILE_TEMPORARY, ctx->temp + 2, 0, 0, 0, 0);
++   set_src(&inst, 1, TGSI_FILE_TEMPORARY, ctx->temp, 0, 1, 2, 3);
++   set_src(&inst, 2, TGSI_FILE_IMMEDIATE, ctx->immediate, 0, 1, 2, 3);
++   base->emit_instruction(base, &inst);
++}
++
++struct tgsi_token *
++LayerVsTokens(const struct tgsi_token *vs, const unsigned *output_mapping,
++              const struct layer_gs *gs)
++{
++   struct tgsi_shader_info info;
++   struct tgsi_parse_context parse;
++   struct layer_vs ctx;
++   struct tgsi_token *out;
++   int position = -1, layer = -1;
++   unsigned layer_mask = 0;
++
++   if (!vs || !gs->valid)
++      return NULL;
++
++   /* The TGSI outputs behind the two D3D registers. */
++   if (tgsi_parse_init(&parse, vs) != TGSI_PARSE_OK)
++      return NULL;
++   while (!tgsi_parse_end_of_tokens(&parse)) {
++      tgsi_parse_token(&parse);
++      if (parse.FullToken.Token.Type != TGSI_TOKEN_TYPE_DECLARATION)
++         continue;
++      const struct tgsi_full_declaration *decl = &parse.FullToken.FullDeclaration;
++      if (decl->Declaration.File != TGSI_FILE_OUTPUT ||
++          decl->Range.First >= PIPE_MAX_SHADER_OUTPUTS)
++         continue;
++      unsigned reg = output_mapping[decl->Range.First];
++      if (reg == gs->position_reg && decl->Declaration.Semantic &&
++          decl->Semantic.Name == TGSI_SEMANTIC_POSITION)
++         position = decl->Range.First;
++      else if (reg == gs->layer_reg &&
++               (decl->Declaration.UsageMask & (1u << gs->layer_comp))) {
++         layer = decl->Range.First;
++         layer_mask = decl->Declaration.UsageMask;
++      }
++   }
++   tgsi_parse_free(&parse);
++   if (position < 0 || layer < 0)
++      return NULL;
++
++   tgsi_scan_shader(vs, &info);
++
++   memset(&ctx, 0, sizeof ctx);
++   ctx.base.prolog = vs_prolog;
++   ctx.base.epilog = vs_epilog;
++   ctx.base.transform_instruction = vs_instruction;
++   ctx.position = position;
++   ctx.layer = layer;
++   ctx.layer_comp = gs->layer_comp;
++   ctx.layer_mask = layer_mask;
++   ctx.temp = info.file_max[TGSI_FILE_TEMPORARY] + 1;
++   ctx.immediate = info.immediate_count;
++
++   out = tgsi_transform_shader(vs, tgsi_num_tokens(vs) + 64, &ctx.base);
++   if (out && (ctx.failed || ctx.base.fail)) {
++      tgsi_free_tokens(out);
++      return NULL;
++   }
++   return out;
++}
+diff --git a/src/gallium/frontends/d3d10umd/LayerEmu.h b/src/gallium/frontends/d3d10umd/LayerEmu.h
+new file mode 100644
+index 0000000..b485d51
+--- /dev/null
++++ b/src/gallium/frontends/d3d10umd/LayerEmu.h
+@@ -0,0 +1,51 @@
++/*
++ * Copyright 2026 the wddm-mali contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Layered rendering without a geometry shader stage.
++ *
++ * Direct3D 10 fills the slices of a volume texture (a colour grading table,
++ * for example) with a geometry shader that passes the triangle through and
++ * only picks SV_RenderTargetArrayIndex from a value the vertex shader wrote.
++ * Such a shader is recognised here.  The draw is then repeated once per
++ * slice, with a copy of the vertex shader that throws away every triangle
++ * belonging to another slice.
++ */
++
++#ifndef LAYER_EMU_H
++#define LAYER_EMU_H
++
++#include "ShaderParse.h"
++#include "pipe/p_shader_tokens.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* The constant buffer slot holding the slice being drawn.  D3D leaves an
++ * application slots 0 to 13. */
++#define LAYER_EMU_CONSTANT_SLOT 14
++
++struct layer_gs {
++   bool valid;
++   unsigned position_reg; /* vertex shader output register with SV_Position */
++   unsigned layer_reg;    /* register and component with the slice number */
++   unsigned layer_comp;
++};
++
++/* True if the DXBC geometry shader does nothing but select the slice. */
++bool
++LayerGsAnalyze(const unsigned *code, struct layer_gs *gs);
++
++/* A copy of the vertex shader for one-slice-at-a-time drawing, or NULL if it
++ * cannot be made.  output_mapping is the one of the vertex shader.  Free with
++ * tgsi_free_tokens(). */
++struct tgsi_token *
++LayerVsTokens(const struct tgsi_token *vs, const unsigned *output_mapping,
++              const struct layer_gs *gs);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* LAYER_EMU_H */
+diff --git a/src/gallium/frontends/d3d10umd/Shader.cpp b/src/gallium/frontends/d3d10umd/Shader.cpp
+index b69db1c..61ec4f4 100644
+--- a/src/gallium/frontends/d3d10umd/Shader.cpp
++++ b/src/gallium/frontends/d3d10umd/Shader.cpp
+@@ -41,6 +41,7 @@
+ #include "BcEmu.h"
+ #include "VideoProcessor.h"
+ 
++#include "tgsi/tgsi_parse.h"
+ #include "tgsi/tgsi_ureg.h"
+ #include "util/u_gen_mipmap.h"
+ #include "util/u_sampler.h"
+@@ -70,12 +71,16 @@ TimedTranslate(const unsigned *code, unsigned *output_mapping)
+ /*
+  * A screen without a geometry shader stage (Panfrost) has no
+  * create_gs_state, and d3d10umd's stream output without a geometry shader
+- * is an empty geometry shader too. Creating either fails the way the DDI
+- * allows, E_OUTOFMEMORY; the object is left empty so that a later bind,
+- * draw or destroy of it touches nothing.
++ * is an empty geometry shader too.  The object is created all the same:
++ * engines treat a failed shader creation as fatal.  A geometry shader that
++ * only picks the slice of a volume or array target is remembered and
++ * carried out by repeating the draw (LayerEmu.h); draws with any other one
++ * bound draw nothing (Draw.cpp).  code is NULL for the stream output forms,
++ * which are never carried out.
+  */
+ static bool
+-GeometryShaderUnsupported(D3D10DDI_HDEVICE hDevice, Shader *pShader, const char *what)
++GeometryShaderUnsupported(D3D10DDI_HDEVICE hDevice, Shader *pShader,
++                          const UINT *code, const char *what)
+ {
+    Device *pDevice = CastDevice(hDevice);
+ 
+@@ -85,9 +90,12 @@ GeometryShaderUnsupported(D3D10DDI_HDEVICE hDevice, Shader *pShader, const char
+    memset(pShader, 0, sizeof *pShader);
+    pShader->type = MESA_SHADER_GEOMETRY;
+    pShader->output_resolved = true;
+-   DebugPrintf("%s: no geometry shader stage on %s, E_OUTOFMEMORY\n", what,
+-               pDevice->screen->get_name(pDevice->screen));
+-   SetError(hDevice, E_OUTOFMEMORY);
++   if (code)
++      LayerGsAnalyze(code, &pShader->layer_gs);
++   DebugPrintf("%s: no geometry shader stage on %s, %s\n", what,
++               pDevice->screen->get_name(pDevice->screen),
++               pShader->layer_gs.valid ? "layer selection, carried out slice by slice"
++                                       : "draws with it are skipped");
+    return true;
+ }
+ 
+@@ -388,6 +396,10 @@ DestroyShader(D3D10DDI_HDEVICE hDevice,   // IN
+    if (pShader->state.tokens) {
+       ureg_free_tokens(pShader->state.tokens);
+    }
++   if (pShader->layer_handle)
++      pipe->delete_vs_state(pipe, pShader->layer_handle);
++   if (pShader->layer_tokens)
++      tgsi_free_tokens(pShader->layer_tokens);
+ }
+ 
+ 
+@@ -615,6 +627,7 @@ CreateVertexShader(D3D10DDI_HDEVICE hDevice,                                  //
+    struct pipe_context *pipe = CastPipeContext(hDevice);
+    Shader *pShader = CastShader(hShader);
+ 
++   memset(pShader, 0, sizeof *pShader);
+    pShader->type = MESA_SHADER_VERTEX;
+    pShader->output_resolved = true;
+ 
+@@ -751,13 +764,13 @@ CreateGeometryShader(D3D10DDI_HDEVICE hDevice,                                //
+    struct pipe_context *pipe = CastPipeContext(hDevice);
+    Shader *pShader = CastShader(hShader);
+ 
+-   if (GeometryShaderUnsupported(hDevice, pShader, "CreateGeometryShader"))
++   if (GeometryShaderUnsupported(hDevice, pShader, pShaderCode, "CreateGeometryShader"))
+       return;
+ 
++   memset(pShader, 0, sizeof *pShader);
+    pShader->type = MESA_SHADER_GEOMETRY;
+    pShader->output_resolved = true;
+ 
+-   memset(&pShader->state, 0, sizeof pShader->state);
+    pShader->state.tokens = TimedTranslate(pShaderCode, pShader->output_mapping);
+ 
+    pShader->handle = pipe->create_gs_state(pipe, &pShader->state);
+@@ -790,7 +803,11 @@ GsSetShader(D3D10DDI_HDEVICE hDevice,  // IN
+       /* Nothing was created, so nothing can be bound; a non-NULL handle
+        * here is one whose creation failed. Draws while it is bound draw
+        * nothing (see Draw.cpp). */
+-      bool ignored = pShader != NULL;
++      bool ignored = pShader != NULL && !pShader->layer_gs.valid;
++      if (pShader)
++         pDevice->layer_gs = pShader->layer_gs;
++      else
++         memset(&pDevice->layer_gs, 0, sizeof pDevice->layer_gs);
+       if (ignored != pDevice->gs_ignored)
+          DebugPrintf("GsSetShader: %s on a screen with no geometry shaders\n",
+                      ignored ? "a geometry shader bound, draws are skipped"
+@@ -935,14 +952,14 @@ CreateGeometryShaderWithStreamOutput(
+     * outputs come from NIR xfb info; a TGSI shader's pipe_stream_output_info
+     * is stored and never turned into that, and the frontend's pass-through
+     * stream output is an empty geometry shader. Neither exists here. */
+-   if (GeometryShaderUnsupported(hDevice, pShader,
++   if (GeometryShaderUnsupported(hDevice, pShader, NULL,
+                                  pData->pShaderCode ? "CreateGeometryShaderWithStreamOutput"
+                                                     : "CreateGeometryShaderWithStreamOutput (no GS, stream output only)"))
+       return;
+ 
++   memset(pShader, 0, sizeof *pShader);
+    pShader->type = MESA_SHADER_GEOMETRY;
+ 
+-   memset(&pShader->state, 0, sizeof pShader->state);
+    if (pData->pShaderCode) {
+       pShader->state.tokens = TimedTranslate(pData->pShaderCode,
+                                                     pShader->output_mapping);
+@@ -1105,6 +1122,7 @@ CreatePixelShader(D3D10DDI_HDEVICE hDevice,                                // IN
+    struct pipe_context *pipe = CastPipeContext(hDevice);
+    Shader *pShader = CastShader(hShader);
+ 
++   memset(pShader, 0, sizeof *pShader);
+    pShader->type = MESA_SHADER_FRAGMENT;
+    pShader->output_resolved = true;
+ 
+diff --git a/src/gallium/frontends/d3d10umd/State.h b/src/gallium/frontends/d3d10umd/State.h
+index b748ac7..29ee04a 100644
+--- a/src/gallium/frontends/d3d10umd/State.h
++++ b/src/gallium/frontends/d3d10umd/State.h
+@@ -83,6 +83,8 @@ CastAdapter(D3D10DDI_HADAPTER hAdapter)
+    return static_cast<Adapter *>(hAdapter.pDrvPrivate);
+ }
+ 
++#include "LayerEmu.h"
++
+ struct Shader
+ {
+    void *handle;
+@@ -90,6 +92,13 @@ struct Shader
+    struct pipe_shader_state state;
+    unsigned output_mapping[PIPE_MAX_SHADER_OUTPUTS];
+    bool output_resolved;
++   /* A geometry shader on a screen without the stage: what LayerEmu.h found. */
++   struct layer_gs layer_gs;
++   /* A vertex shader: its copy for drawing one slice at a time, made for
++    * the geometry shader described by layer_key. */
++   struct layer_gs layer_key;
++   struct tgsi_token *layer_tokens;
++   void *layer_handle;
+ };
+ 
+ struct Query;
+@@ -144,6 +153,9 @@ struct Device
+    /* A geometry shader handle was bound on a screen without the stage: draws
+     * draw nothing rather than run the vertex shader as if it were absent. */
+    bool gs_ignored;
++   /* The bound geometry shader only picks the slice: draws are repeated per
++    * slice instead (Draw.cpp). */
++   struct layer_gs layer_gs;
+ 
+    unsigned max_dual_source_render_targets;
+ 
+diff --git a/src/gallium/frontends/d3d10umd/meson.build b/src/gallium/frontends/d3d10umd/meson.build
+index 23acd4c..e147df6 100644
+--- a/src/gallium/frontends/d3d10umd/meson.build
++++ b/src/gallium/frontends/d3d10umd/meson.build
+@@ -15,6 +15,7 @@ libd3d10umd = static_library(
+     'DxgiFns.cpp',
+     'Format.cpp',
+     'InputAssembly.cpp',
++    'LayerEmu.c',
+     'OutputMerger.cpp',
+     'Query.cpp',
+     'Rasterizer.cpp',

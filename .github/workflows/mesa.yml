@@ -13,6 +13,7 @@ on:
       - 'win32-compat/**'
       - 'include/**'
       - 'tools/windows/gsso.cpp'
+      - 'tools/windows/layertest.cpp'
       - 'tools/windows/emucheck.cpp'
       - 'tools/windows/gltri.cpp'
       - 'tools/windows/copytest.cpp'
@@ -113,7 +114,8 @@ jobs:
           if ($LASTEXITCODE) { throw "softpipe present test failed ($LASTEXITCODE)" }
           # Geometry shaders and stream output: softpipe has them; with
           # D3D10UMD_NO_GS=1 the frontend takes the path it takes on Panfrost
-          # (every create fails, nothing after that crashes).
+          # (the creates succeed, draws with those shaders are left out,
+          # except a geometry shader that only picks a slice: layertest).
           cl /nologo /EHsc /O2 /MD tools\windows\gsso.cpp /Fe:gsso.exe
           if ($LASTEXITCODE) { throw 'gsso build failed' }
           # 4b, a GS that indexes its input vertices by a loop counter, hangs
@@ -126,8 +128,12 @@ jobs:
           $env:D3D10UMD_NO_GS = '1'
           .\gsso.exe $dll nogs
           if ($LASTEXITCODE) { throw "gsso on softpipe without geometry shaders failed ($LASTEXITCODE)" }
+          cl /nologo /EHsc /O2 /MD tools\windows\layertest.cpp /Fe:layertest.exe
+          if ($LASTEXITCODE) { throw 'layertest build failed' }
+          .\layertest.exe $dll
+          if ($LASTEXITCODE) { throw "layered rendering without geometry shaders failed ($LASTEXITCODE)" }
           Remove-Item Env:D3D10UMD_NO_GS
-          Copy-Item $dll, triangle.exe, present.exe, gsso.exe out\
+          Copy-Item $dll, triangle.exe, present.exe, gsso.exe, layertest.exe out\
 
       - uses: actions/upload-artifact@v4
         with:
@@ -368,9 +374,9 @@ jobs:
           if (Test-Path present-hang.txt) { Get-Content present-hang.txt | Select-String -NotMatch 'NatVis|ModLoad' | Select-Object -Last 150 }
 
           # Geometry shaders and stream output on Panfrost, which has
-          # neither: the three creates fail with E_OUTOFMEMORY and every step
-          # after them returns. Nothing executes the jobs, so the pixel
-          # checks are arbitrary; only the create lines and "done" count.
+          # neither: the three creates succeed and every step after them
+          # returns. Nothing executes the jobs, so the pixel checks are
+          # arbitrary; only the create lines and "done" count.
           $gr = Run-Triangle 'gsso' 'gsso.exe' 'nogs'
           Get-Content gsso.out, gsso.err -ErrorAction SilentlyContinue | Select-String -NotMatch 'ioctl|  ->' | Select-Object -Last 30
           if (Test-Path gsso-crash.txt) { Get-Content gsso-crash.txt | Select-String -NotMatch 'NatVis|ModLoad' | Select-Object -Last 60 }
@@ -413,7 +419,7 @@ jobs:
           if ($gr -eq 'hang') { throw 'gsso.exe hung' }
           if ($gout -notmatch '(?m)^done') { throw "gsso.exe did not finish ($gr)" }
           foreach ($n in 1, 2, 3) {
-            if ($gout -notmatch "(?m)^UNSUPPORTED +$n ") { throw "gsso.exe step $n was not UNSUPPORTED on Panfrost" }
+            if ($gout -notmatch "(?m)^PASS +$n ") { throw "gsso.exe step $n did not PASS on Panfrost" }
           }
 
       - name: D3D11 video decode through the D3D11.1 interface (vdectest, fake decoder)

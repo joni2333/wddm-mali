@@ -1,0 +1,44 @@
+From: T20 port <noreply@localhost>
+Subject: [PATCH] panfrost: answer event queries
+
+PIPE_QUERY_GPU_FINISHED had no case in get_query_result, so a Direct3D event
+query never finished and whoever waited for one hung. Flush, wait on the
+fence and report it.
+---
+diff --git a/src/gallium/drivers/panfrost/pan_context.c b/src/gallium/drivers/panfrost/pan_context.c
+index c77739b..11e3945 100644
+--- a/src/gallium/drivers/panfrost/pan_context.c
++++ b/src/gallium/drivers/panfrost/pan_context.c
+@@ -17,6 +17,7 @@
+ #include "util/half_float.h"
+ #include "util/libsync.h"
+ #include "util/macros.h"
++#include "util/os_time.h"
+ #include "util/u_debug_cb.h"
+ #include "util/u_helpers.h"
+ #include "util/u_inlines.h"
+@@ -904,6 +905,24 @@ panfrost_get_query_result(struct pipe_context *pipe, struct pipe_query *q,
+       vresult->u64 = query->end - query->start;
+       break;
+ 
++   /* Event queries (D3D11_QUERY_EVENT).  Without an answer here they read
++    * "not finished" for ever, and whoever waits for one hangs. */
++   case PIPE_QUERY_GPU_FINISHED: {
++      struct pipe_screen *screen = pipe->screen;
++      struct pipe_fence_handle *fence = NULL;
++
++      pipe->flush(pipe, &fence, 0);
++      if (fence) {
++         bool done = screen->fence_finish(screen, NULL, fence,
++                                          wait ? OS_TIMEOUT_INFINITE : 1000000);
++         screen->fence_reference(screen, &fence, NULL);
++         if (!done)
++            return false;
++      }
++      vresult->b = true;
++      break;
++   }
++
+    default:
+       /* TODO: more queries */
+       break;

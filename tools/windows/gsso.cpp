@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0
 //
 // gsso: geometry shaders and stream output, each step on its own, so that a
-// driver without them fails the creates cleanly and nothing after that
-// crashes.
+// driver without them takes the creates, draws nothing with them and does
+// not crash.
 //
 //   gsso.exe hw | warp | <software DLL>  [gs | nogs]
 //
 // hw: the adapter whose description names the Mali. warp: WARP. Anything
 // else is loaded as a D3D_DRIVER_TYPE_SOFTWARE DLL (libgallium_d3d10.dll).
 // The second argument says what to expect: gs, geometry shaders and stream
-// output work; nogs, every create of one fails. Without it either is
-// accepted. A create that fails is UNSUPPORTED, unless "gs" was given.
+// output work; nogs, the creates succeed (engines treat a failure as fatal)
+// but draws with those shaders do nothing. Without it either is accepted.
+// A draw that was left out is UNSUPPORTED, unless "gs" was given.
 //
 // Steps (one PASS / FAIL / UNSUPPORTED line each):
 //   1  CreateGeometryShader (a triangle GS that swaps red and blue, no
@@ -134,10 +135,9 @@ static bool skipped(const char *label)
 static void created(const char *step, HRESULT hr)
 {
     if (SUCCEEDED(hr))
-        line(g_expect < 0 ? "FAIL" : "PASS", step, "hr=0x%08lx%s", (unsigned long)hr,
-             g_expect < 0 ? " (expected to fail)" : "");
+        line("PASS", step, "hr=0x%08lx", (unsigned long)hr);
     else
-        line(g_expect > 0 ? "FAIL" : "UNSUPPORTED", step, "hr=0x%08lx", (unsigned long)hr);
+        line(g_expect ? "FAIL" : "UNSUPPORTED", step, "hr=0x%08lx", (unsigned long)hr);
 }
 
 static ID3DBlob *compile(const char *entry, const char *target)
@@ -188,6 +188,18 @@ static bool near_(unsigned got, unsigned want)
             return false;
     }
     return true;
+}
+
+/* A draw through a geometry shader: blue where the screen runs it, the clear
+ * colour where it leaves the draw out. */
+static void swapped(const char *step, unsigned c)
+{
+    const char *verdict = "FAIL";
+    if (g_expect >= 0 && near_(c, BLUE))
+        verdict = "PASS";
+    else if (g_expect <= 0 && near_(c, GREY))
+        verdict = "UNSUPPORTED";
+    line(verdict, step, "centre 0x%06x, want 0x%06x", c, g_expect < 0 ? GREY : BLUE);
 }
 
 /* GetData until it answers, or give up after two seconds. */
@@ -373,8 +385,7 @@ int main(int argc, char **argv)
         ctx->GSSetShader(gs, nullptr, 0);
         ctx->Draw(3, 0);
         ctx->GSSetShader(nullptr, nullptr, 0);
-        unsigned c = centre();
-        line(near_(c, BLUE) ? "PASS" : "FAIL", "4 GSSetShader + Draw", "centre 0x%06x, want 0x%06x", c, BLUE);
+        swapped("4 GSSetShader + Draw", centre());
     } else {
         line("UNSUPPORTED", "4 GSSetShader + Draw", "no geometry shader to bind");
     }
@@ -396,13 +407,12 @@ int main(int argc, char **argv)
             ctx->GSSetShader(gsl, nullptr, 0);
             ctx->Draw(3, 0);
             ctx->GSSetShader(nullptr, nullptr, 0);
-            unsigned c = centre();
-            line(near_(c, BLUE) ? "PASS" : "FAIL", "4b GS indexing its inputs + Draw", "centre 0x%06x, want 0x%06x",
-                 c, BLUE);
+            swapped("4b GS indexing its inputs + Draw", centre());
             gsl->Release();
         }
     }
 
+    bool streamed = false;
     step("5");
     /* 5: with no SO shader the same calls still run (targets, queries, a
      * draw); nothing is written and the counts are zero. */
@@ -436,14 +446,15 @@ int main(int argc, char **argv)
                 line("FAIL", "5 SO queries", "GetData hr=0x%08lx / 0x%08lx", (unsigned long)rs,
                      (unsigned long)ro);
             } else {
-                UINT64 want = passSo ? 1 : 0;
+                streamed = passSo && st.NumPrimitivesWritten == 1;
+                UINT64 want = passSo && (g_expect > 0 || (!g_expect && streamed)) ? 1 : 0;
                 bool ok = st.NumPrimitivesWritten == want && !overflow;
                 line(ok ? "PASS" : "FAIL", "5 SO queries", "written %llu (want %llu), storage needed %llu, overflow %d",
                      (unsigned long long)st.NumPrimitivesWritten, (unsigned long long)want,
                      (unsigned long long)st.PrimitivesStorageNeeded, overflow);
             }
 
-            if (passSo) {
+            if (streamed) {
                 D3D11_MAPPED_SUBRESOURCE m;
                 ctx->CopyResource(soStage, sob);
                 if (FAILED(ctx->Map(soStage, 0, D3D11_MAP_READ, 0, &m))) {
@@ -456,7 +467,7 @@ int main(int argc, char **argv)
                     ctx->Unmap(soStage, 0);
                 }
             } else {
-                line("UNSUPPORTED", "5 SO buffer contents", "no stream output shader");
+                line(g_expect > 0 ? "FAIL" : "UNSUPPORTED", "5 SO buffer contents", "nothing was streamed out");
             }
             qs->Release();
             qo->Release();
@@ -471,7 +482,7 @@ int main(int argc, char **argv)
         ctx->DrawAuto();
         ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
         unsigned c = centre();
-        if (passSo)
+        if (streamed)
             line(near_(c, RED) ? "PASS" : "FAIL", "6 DrawAuto", "centre 0x%06x, want 0x%06x", c, RED);
         else
             line(near_(c, GREY) ? "UNSUPPORTED" : "FAIL", "6 DrawAuto",

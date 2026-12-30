@@ -1,0 +1,498 @@
+From: T20 port <noreply@localhost>
+Subject: [PATCH] panfrost: rewrite TGSI that tgsi_to_nir cannot take
+
+d3d10umd hands over SWITCH statements (tgsi_to_nir aborts on them), reads of
+the immediate constant buffer with a register index (read without it) and a
+float compare on the integer front face value (back faces count as front).
+Rewrite the three before tgsi_to_nir.
+---
+diff --git a/src/gallium/drivers/panfrost/pan_shader.c b/src/gallium/drivers/panfrost/pan_shader.c
+index 970a271..cd8bfe3 100644
+--- a/src/gallium/drivers/panfrost/pan_shader.c
++++ b/src/gallium/drivers/panfrost/pan_shader.c
+@@ -9,6 +9,7 @@
+ 
+ #include "pan_shader.h"
+ #include "nir/tgsi_to_nir.h"
++#include "pan_tgsi_fixups.h"
+ #include "util/u_memory.h"
+ #include "util/u_prim.h"
+ #include "nir_builder.h"
+@@ -513,6 +514,18 @@ panfrost_default_shader_key(struct panfrost_uncompiled_shader *so)
+    return key;
+ }
+ 
++static nir_shader *
++panfrost_tgsi_to_nir(const struct tgsi_token *tokens, struct pipe_screen *screen)
++{
++   unsigned max = fixup_count(tokens) * 8 + 1024;
++   struct tgsi_token *fixed = malloc(max * sizeof *fixed);
++   unsigned n = fixed ? pan_tgsi_fixups(tokens, fixed, max) : 0;
++   nir_shader *nir = tgsi_to_nir(n ? fixed : tokens, screen, false);
++
++   free(fixed);
++   return nir;
++}
++
+ static void *
+ panfrost_create_shader_state_body(struct pipe_context *pctx,
+                                   const struct pipe_shader_state *cso)
+@@ -521,7 +534,7 @@ panfrost_create_shader_state_body(struct pipe_context *pctx,
+ 
+    uint64_t slow_t0 = mali_slow_now();
+    nir_shader *nir = (cso->type == PIPE_SHADER_IR_TGSI)
+-                        ? tgsi_to_nir(cso->tokens, pctx->screen, false)
++                        ? panfrost_tgsi_to_nir(cso->tokens, pctx->screen)
+                         : cso->ir.nir;
+    MALI_SLOW(slow_t0, "tgsi-to-nir", "%s, %u tokens",
+              mesa_shader_stage_name(nir->info.stage),
+diff --git a/src/gallium/drivers/panfrost/pan_tgsi_fixups.h b/src/gallium/drivers/panfrost/pan_tgsi_fixups.h
+new file mode 100644
+index 0000000..d53c86d
+--- /dev/null
++++ b/src/gallium/drivers/panfrost/pan_tgsi_fixups.h
+@@ -0,0 +1,444 @@
++/*
++ * Copyright 2026 the wddm-mali contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * TGSI rewrites for what tgsi_to_nir cannot do with the shaders d3d10umd
++ * makes.
++ *
++ * SWITCH/CASE/DEFAULT/ENDSWITCH, which tgsi_to_nir aborts on, become loops
++ * and ifs:
++ *
++ *   SWITCH v    MOV S.x, v ; S.y = 0 (matched) ; S.w = 0 (continue asked) ; BGNLOOP
++ *   CASE c      close the running if ; S.y |= (S.x == c) ; UIF S.y before the first statement
++ *   DEFAULT     close the running if ; S.y |= (S.x differs from every case) ; UIF S.y
++ *   BRK         stays: it leaves the one-pass loop
++ *   CONT        S.w = 1 ; BRK ; after ENDLOOP: UIF S.w ; CONT ; ENDIF
++ *   ENDSWITCH   close the running if ; BRK ; ENDLOOP
++ *
++ * IMM[reg+n] (Direct3D's immediate constant buffer) is read without the index:
++ * such reads go to a temporary array that holds a copy of the immediates.
++ *
++ * "CMP x, face, 0, -1" compares a float, but face arrives as integer -1/0, so
++ * back faces would count as front faces: it is simply "MOV x, face".
++ */
++
++#ifndef PAN_TGSI_FIXUPS_H
++#define PAN_TGSI_FIXUPS_H
++
++#include "pipe/p_shader_tokens.h"
++#include "compiler/shader_enums.h"
++
++/* pan_tgsi_fixups() returns the number of tokens written to out, 0 if there
++ * is nothing to rewrite (use the input) or the input is not as expected. */
++
++#define FIXUP_MAX_SWITCHES 16
++
++static unsigned fixup_count(const struct tgsi_token *in)
++{
++   const struct tgsi_header *h = (const struct tgsi_header *)in;
++   return h->HeaderSize + h->BodySize;
++}
++
++/* tokens an entry occupies: an instruction's NrTokens does not count its first token */
++static unsigned fixup_len(const struct tgsi_token *t)
++{
++   if (t->Type == TGSI_TOKEN_TYPE_INSTRUCTION)
++      return t->NrTokens + 1;
++   if (t->Type == TGSI_TOKEN_TYPE_IMMEDIATE)
++      return ((const struct tgsi_immediate *)t)->NrTokens;
++   return t->NrTokens;
++}
++
++struct fixup_out { struct tgsi_token *p; unsigned n, max; };
++
++static void fixup_put(struct fixup_out *o, const void *tok)
++{
++   if (o->n < o->max)
++      o->p[o->n] = *(const struct tgsi_token *)tok;
++   o->n++;
++}
++static void fixup_ins(struct fixup_out *o, unsigned op, unsigned ndst, unsigned nsrc, unsigned extra)
++{
++   struct tgsi_instruction i = {0};
++   i.Type = TGSI_TOKEN_TYPE_INSTRUCTION;
++   i.NrTokens = extra;
++   i.Opcode = op;
++   i.NumDstRegs = ndst;
++   i.NumSrcRegs = nsrc;
++   fixup_put(o, &i);
++}
++static void fixup_dst(struct fixup_out *o, int temp, unsigned mask)
++{
++   struct tgsi_dst_register d = {0};
++   d.File = TGSI_FILE_TEMPORARY;
++   d.WriteMask = mask;
++   d.Index = temp;
++   fixup_put(o, &d);
++}
++static void fixup_src(struct fixup_out *o, int temp, unsigned c)
++{
++   struct tgsi_src_register s = {0};
++   s.File = TGSI_FILE_TEMPORARY;
++   s.Index = temp;
++   s.SwizzleX = s.SwizzleY = s.SwizzleZ = s.SwizzleW = c;
++   fixup_put(o, &s);
++}
++static void fixup_copy(struct fixup_out *o, const struct tgsi_token *from, unsigned n)
++{
++   for (unsigned i = 0; i < n; i++)
++      fixup_put(o, from + i);
++}
++static unsigned fixup_opcode(const struct tgsi_token *t)
++{
++   return ((const struct tgsi_instruction *)t)->Opcode;
++}
++
++/* first operand token of an instruction */
++static unsigned fixup_operands(const struct tgsi_token *t)
++{
++   const struct tgsi_instruction *i = (const struct tgsi_instruction *)t;
++   unsigned k = 1;
++   if (i->Label)
++      k++;
++   if (i->Texture) {
++      const struct tgsi_instruction_texture *x = (const struct tgsi_instruction_texture *)(t + k);
++      k += 1 + x->NumOffsets;
++   }
++   if (i->Memory)
++      k++;
++   return k;
++}
++static unsigned fixup_dst_len(const struct tgsi_token *t)
++{
++   const struct tgsi_dst_register *d = (const struct tgsi_dst_register *)t;
++   unsigned k = 1 + d->Indirect;
++   if (d->Dimension) {
++      const struct tgsi_dimension *m = (const struct tgsi_dimension *)(t + k);
++      k += 1 + m->Indirect;
++   }
++   return k;
++}
++static unsigned fixup_src_len(const struct tgsi_token *t)
++{
++   const struct tgsi_src_register *r = (const struct tgsi_src_register *)t;
++   unsigned k = 1 + r->Indirect;
++   if (r->Dimension) {
++      const struct tgsi_dimension *m = (const struct tgsi_dimension *)(t + k);
++      k += 1 + m->Indirect;
++   }
++   return k;
++}
++
++/* Copies one instruction, with the immediate and face rewrites. */
++static void fixup_instr(struct fixup_out *o, const struct tgsi_token *t, int face, int immbase, unsigned arrayid)
++{
++   const struct tgsi_instruction *in = (const struct tgsi_instruction *)t;
++   unsigned len = fixup_len(t), first = fixup_operands(t), k = first, i;
++   for (i = 0; i < in->NumDstRegs; i++)
++      k += fixup_dst_len(t + k);
++
++   if (in->Opcode == TGSI_OPCODE_CMP && face >= 0 && in->NumSrcRegs == 3 && in->NumDstRegs == 1) {
++      const struct tgsi_src_register *r = (const struct tgsi_src_register *)(t + k);
++      if (r->File == TGSI_FILE_INPUT && r->Index == face && !r->Indirect && !r->Dimension && !r->Negate && !r->Absolute) {
++         struct tgsi_instruction m = *in;
++         m.Opcode = TGSI_OPCODE_MOV;
++         m.NumSrcRegs = 1;
++         m.NrTokens = k - 1 + 1;
++         fixup_put(o, &m);
++         fixup_copy(o, t + 1, k - 1 + 1);
++         return;
++      }
++   }
++
++   unsigned at = o->n;
++   fixup_copy(o, t, len);
++   if (immbase < 0 || o->n > o->max)
++      return;
++   for (i = 0; i < in->NumSrcRegs && k < len; i++) {
++      struct tgsi_src_register *r = (struct tgsi_src_register *)(o->p + at + k);
++      if (r->File == TGSI_FILE_IMMEDIATE && r->Indirect) {
++         struct tgsi_ind_register *ind = (struct tgsi_ind_register *)(o->p + at + k + 1);
++         r->File = TGSI_FILE_TEMPORARY;
++         r->Index += immbase;
++         ind->ArrayID = arrayid;
++      }
++      k += fixup_src_len(t + k);
++   }
++}
++
++static unsigned pan_tgsi_fixups(const struct tgsi_token *in, struct tgsi_token *out, unsigned max)
++{
++   const struct tgsi_header *h = (const struct tgsi_header *)in;
++   unsigned total = fixup_count(in), pos, nsw = 0, temps = 0;
++   struct fixup_out o = { out, 0, max };
++   struct { int temp; unsigned matched_open, pending, has_cont, loops; } sw[FIXUP_MAX_SWITCHES];
++   int depth = 0;
++   unsigned loops = 0;
++   int declared = 0;
++   unsigned nimm = 0, arrayid = 1;
++   int face = -1, faceused = 0, indimm = 0, immbase = -1;
++
++   /* first pass: number of switches and the highest temporary */
++   for (pos = h->HeaderSize; pos < total; ) {
++      const struct tgsi_token *t = in + pos;
++      unsigned n = fixup_len(t);
++      if (!n || pos + n > total)
++         return 0;
++      if (t->Type == TGSI_TOKEN_TYPE_INSTRUCTION && fixup_opcode(t) == TGSI_OPCODE_SWITCH)
++         nsw++;
++      if (t->Type == TGSI_TOKEN_TYPE_DECLARATION) {
++         const struct tgsi_declaration *d = (const struct tgsi_declaration *)t;
++         const struct tgsi_declaration_range *r = (const struct tgsi_declaration_range *)(t + 1);
++         if (d->File == TGSI_FILE_TEMPORARY) {
++            if (r->Last + 1 > temps)
++               temps = r->Last + 1;
++            if (d->Array) {
++               const struct tgsi_declaration_array *a = (const struct tgsi_declaration_array *)(t + n - 1);
++               if (a->ArrayID + 1 > arrayid)
++                  arrayid = a->ArrayID + 1;
++            }
++         }
++         if (d->File == TGSI_FILE_INPUT && d->Semantic &&
++             ((const struct tgsi_processor *)(in + 1))->Processor == MESA_SHADER_FRAGMENT) {
++            unsigned k = 2 + d->Dimension + d->Interpolate;
++            if (((const struct tgsi_declaration_semantic *)(t + k))->Name == TGSI_SEMANTIC_FACE)
++               face = r->First;
++         }
++      }
++      if (t->Type == TGSI_TOKEN_TYPE_IMMEDIATE)
++         nimm += (n - 1) / 4;
++      if (t->Type == TGSI_TOKEN_TYPE_INSTRUCTION) {
++         const struct tgsi_instruction *ins = (const struct tgsi_instruction *)t;
++         unsigned k = fixup_operands(t), i;
++         for (i = 0; i < ins->NumDstRegs && k < n; i++)
++            k += fixup_dst_len(t + k);
++         for (i = 0; i < ins->NumSrcRegs && k < n; i++) {
++            const struct tgsi_src_register *r = (const struct tgsi_src_register *)(t + k);
++            if (r->File == TGSI_FILE_IMMEDIATE && r->Indirect)
++               indimm = 1;
++            if (ins->Opcode == TGSI_OPCODE_CMP && i == 0 && face >= 0 && r->File == TGSI_FILE_INPUT && r->Index == face)
++               faceused = 1;
++            k += fixup_src_len(t + k);
++         }
++      }
++      pos += n;
++   }
++   if ((!nsw && !indimm && !faceused) || nsw * 2 + temps + nimm > 30000)
++      return 0;
++
++   fixup_copy(&o, in, h->HeaderSize);               /* header and processor */
++   unsigned next_temp = temps;
++
++   for (pos = h->HeaderSize; pos < total; ) {
++      const struct tgsi_token *t = in + pos;
++      unsigned n = fixup_len(t);
++      pos += n;
++      if (t->Type != TGSI_TOKEN_TYPE_INSTRUCTION) {
++         fixup_copy(&o, t, n);
++         continue;
++      }
++      if (!declared) {                            /* our temporaries, before the code */
++         struct tgsi_declaration d = {0};
++         struct tgsi_declaration_range r = {0};
++         d.Type = TGSI_TOKEN_TYPE_DECLARATION;
++         d.NrTokens = 2;
++         d.File = TGSI_FILE_TEMPORARY;
++         d.UsageMask = TGSI_WRITEMASK_XYZW;
++         r.First = temps;
++         r.Last = temps + nsw * 2 - 1;
++         if (nsw) {
++            fixup_put(&o, &d);
++            fixup_put(&o, &r);
++         }
++         if (indimm && nimm) {                    /* array with a copy of the immediates */
++            struct tgsi_declaration_array a = {0};
++            immbase = temps + nsw * 2;
++            d.NrTokens = 3;
++            d.Array = 1;
++            r.First = immbase;
++            r.Last = immbase + nimm - 1;
++            a.ArrayID = arrayid;
++            fixup_put(&o, &d);
++            fixup_put(&o, &r);
++            fixup_put(&o, &a);
++            for (unsigned m = 0; m < nimm; m++) {
++               struct tgsi_src_register s = {0};
++               s.File = TGSI_FILE_IMMEDIATE;
++               s.Index = m;
++               s.SwizzleX = 0;
++               s.SwizzleY = 1;
++               s.SwizzleZ = 2;
++               s.SwizzleW = 3;
++               fixup_ins(&o, TGSI_OPCODE_MOV, 1, 1, 2);
++               fixup_dst(&o, immbase + m, TGSI_WRITEMASK_XYZW);
++               fixup_put(&o, &s);
++            }
++         }
++         declared = 1;
++      }
++      unsigned op = fixup_opcode(t);
++      int S = depth ? sw[depth - 1].temp : 0;
++
++      /* the if around the statements of a case opens before the first of them */
++      if (depth && sw[depth - 1].pending && op != TGSI_OPCODE_CASE && op != TGSI_OPCODE_DEFAULT &&
++          op != TGSI_OPCODE_ENDSWITCH) {
++         fixup_ins(&o, TGSI_OPCODE_UIF, 0, 1, 1);
++         fixup_src(&o, S, TGSI_SWIZZLE_Y);
++         sw[depth - 1].pending = 0;
++         sw[depth - 1].matched_open = 1;
++      }
++
++      switch (op) {
++      case TGSI_OPCODE_SWITCH:
++         if (depth == FIXUP_MAX_SWITCHES)
++            return 0;
++         S = next_temp;
++         next_temp += 2;
++         sw[depth].temp = S;
++         sw[depth].matched_open = sw[depth].pending = sw[depth].has_cont = 0;
++         sw[depth].loops = loops;
++         depth++;
++         fixup_ins(&o, TGSI_OPCODE_MOV, 1, 1, n);       /* MOV S.x, v (v's tokens as they are) */
++         fixup_dst(&o, S, TGSI_WRITEMASK_X);
++         fixup_copy(&o, t + 1, n - 1);
++         fixup_ins(&o, TGSI_OPCODE_XOR, 1, 2, 3);       /* S.yw = 0 */
++         fixup_dst(&o, S, TGSI_WRITEMASK_Y | TGSI_WRITEMASK_W);
++         fixup_src(&o, S, TGSI_SWIZZLE_X);
++         fixup_src(&o, S, TGSI_SWIZZLE_X);
++         fixup_ins(&o, TGSI_OPCODE_BGNLOOP, 0, 0, 0);
++         break;
++
++      case TGSI_OPCODE_CASE:
++         if (!depth)
++            return 0;
++         if (sw[depth - 1].matched_open) {
++            fixup_ins(&o, TGSI_OPCODE_ENDIF, 0, 0, 0);
++            sw[depth - 1].matched_open = 0;
++         }
++         fixup_ins(&o, TGSI_OPCODE_USEQ, 1, 2, 2 + n - 1);
++         fixup_dst(&o, S, TGSI_WRITEMASK_Z);
++         fixup_src(&o, S, TGSI_SWIZZLE_X);
++         fixup_copy(&o, t + 1, n - 1);
++         fixup_ins(&o, TGSI_OPCODE_OR, 1, 2, 3);
++         fixup_dst(&o, S, TGSI_WRITEMASK_Y);
++         fixup_src(&o, S, TGSI_SWIZZLE_Y);
++         fixup_src(&o, S, TGSI_SWIZZLE_Z);
++         sw[depth - 1].pending = 1;
++         break;
++
++      case TGSI_OPCODE_DEFAULT: {
++         if (!depth)
++            return 0;
++         if (sw[depth - 1].matched_open) {
++            fixup_ins(&o, TGSI_OPCODE_ENDIF, 0, 0, 0);
++            sw[depth - 1].matched_open = 0;
++         }
++         /* S2.x = no case of this switch matches: look at all of them, before and after */
++         int S2 = S + 1;
++         fixup_ins(&o, TGSI_OPCODE_USEQ, 1, 2, 3);      /* all ones */
++         fixup_dst(&o, S2, TGSI_WRITEMASK_X);
++         fixup_src(&o, S, TGSI_SWIZZLE_X);
++         fixup_src(&o, S, TGSI_SWIZZLE_X);
++         unsigned first = 0;                          /* find this switch's SWITCH */
++         {
++            unsigned stack[FIXUP_MAX_SWITCHES + 1], sd = 0;
++            for (unsigned q = h->HeaderSize; q < (unsigned)(t - in); q += fixup_len(in + q)) {
++               if (in[q].Type != TGSI_TOKEN_TYPE_INSTRUCTION)
++                  continue;
++               if (fixup_opcode(in + q) == TGSI_OPCODE_SWITCH && sd <= FIXUP_MAX_SWITCHES)
++                  stack[sd++] = q;
++               else if (fixup_opcode(in + q) == TGSI_OPCODE_ENDSWITCH && sd)
++                  sd--;
++            }
++            if (!sd)
++               return 0;
++            first = stack[sd - 1];
++         }
++         int level = 0;
++         for (unsigned q = first + fixup_len(in + first); q < total; q += fixup_len(in + q)) {
++            if (in[q].Type != TGSI_TOKEN_TYPE_INSTRUCTION)
++               continue;
++            unsigned qop = fixup_opcode(in + q), qn = fixup_len(in + q);
++            if (qop == TGSI_OPCODE_SWITCH)
++               level++;
++            else if (qop == TGSI_OPCODE_ENDSWITCH) {
++               if (!level--)
++                  break;
++            } else if (qop == TGSI_OPCODE_CASE && !level) {
++               fixup_ins(&o, TGSI_OPCODE_USNE, 1, 2, 2 + qn - 1);
++               fixup_dst(&o, S2, TGSI_WRITEMASK_Y);
++               fixup_src(&o, S, TGSI_SWIZZLE_X);
++               fixup_copy(&o, in + q + 1, qn - 1);
++               fixup_ins(&o, TGSI_OPCODE_AND, 1, 2, 3);
++               fixup_dst(&o, S2, TGSI_WRITEMASK_X);
++               fixup_src(&o, S2, TGSI_SWIZZLE_X);
++               fixup_src(&o, S2, TGSI_SWIZZLE_Y);
++            }
++         }
++         fixup_ins(&o, TGSI_OPCODE_OR, 1, 2, 3);
++         fixup_dst(&o, S, TGSI_WRITEMASK_Y);
++         fixup_src(&o, S, TGSI_SWIZZLE_Y);
++         fixup_src(&o, S2, TGSI_SWIZZLE_X);
++         sw[depth - 1].pending = 1;
++         break;
++      }
++
++      case TGSI_OPCODE_ENDSWITCH: {
++         if (!depth)
++            return 0;
++         if (sw[depth - 1].matched_open)
++            fixup_ins(&o, TGSI_OPCODE_ENDIF, 0, 0, 0);
++         fixup_ins(&o, TGSI_OPCODE_BRK, 0, 0, 0);
++         fixup_ins(&o, TGSI_OPCODE_ENDLOOP, 0, 0, 0);
++         depth--;
++         if (sw[depth].has_cont) {                    /* pass the continue on to the outer loop */
++            fixup_ins(&o, TGSI_OPCODE_UIF, 0, 1, 1);
++            fixup_src(&o, S, TGSI_SWIZZLE_W);
++            if (depth && sw[depth - 1].loops == sw[depth].loops) {   /* still inside a switch */
++               int P = sw[depth - 1].temp;
++               sw[depth - 1].has_cont = 1;
++               fixup_ins(&o, TGSI_OPCODE_MOV, 1, 1, 2);
++               fixup_dst(&o, P, TGSI_WRITEMASK_W);
++               fixup_src(&o, S, TGSI_SWIZZLE_W);
++               fixup_ins(&o, TGSI_OPCODE_BRK, 0, 0, 0);
++            } else {
++               fixup_ins(&o, TGSI_OPCODE_CONT, 0, 0, 0);
++            }
++            fixup_ins(&o, TGSI_OPCODE_ENDIF, 0, 0, 0);
++         }
++         break;
++      }
++
++      case TGSI_OPCODE_CONT:
++         if (depth && sw[depth - 1].loops == loops) {
++            sw[depth - 1].has_cont = 1;
++            fixup_ins(&o, TGSI_OPCODE_NOT, 1, 1, 2);    /* S.w = ~0 (S.w is 0 here) */
++            fixup_dst(&o, S, TGSI_WRITEMASK_W);
++            fixup_src(&o, S, TGSI_SWIZZLE_W);
++            fixup_ins(&o, TGSI_OPCODE_BRK, 0, 0, 0);
++            break;
++         }
++         fixup_copy(&o, t, n);
++         break;
++
++      case TGSI_OPCODE_BGNLOOP:
++         loops++;
++         fixup_copy(&o, t, n);
++         break;
++      case TGSI_OPCODE_ENDLOOP:
++         loops--;
++         fixup_copy(&o, t, n);
++         break;
++      default:
++         fixup_instr(&o, t, face, immbase, arrayid);
++         break;
++      }
++   }
++   if (depth || o.n > o.max)
++      return 0;
++   struct tgsi_header *oh = (struct tgsi_header *)out;
++   oh->BodySize = o.n - oh->HeaderSize;
++   return o.n;
++}
++
++#endif /* PAN_TGSI_FIXUPS_H */

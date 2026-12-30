@@ -1,0 +1,19 @@
+From: T20 port <noreply@localhost>
+Subject: [PATCH] d3d10umd: keep the offset of an indexed immediate buffer read
+
+For icb[r + n] the register with n added was built and then not used: the
+indirect operand was made from the start of the buffer.
+---
+diff --git a/src/gallium/frontends/d3d10umd/ShaderTGSI.c b/src/gallium/frontends/d3d10umd/ShaderTGSI.c
+index 412f570..34ec91c 100644
+--- a/src/gallium/frontends/d3d10umd/ShaderTGSI.c
++++ b/src/gallium/frontends/d3d10umd/ShaderTGSI.c
+@@ -1056,7 +1056,7 @@ translate_src_operand(struct Shader_xlate *sx,
+          reg = sx->imms;
+          reg.Index += operand->base.index[0].imm;
+          reg = ureg_src_indirect(
+-            sx->imms,
++            reg,
+             translate_relative_operand(sx, &operand->base.index[0].rel));
+          break;
+       default:

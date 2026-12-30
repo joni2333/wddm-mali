@@ -1,0 +1,91 @@
+From: T20 port <noreply@localhost>
+Subject: [PATCH] d3d10umd: clear layered views slice by slice where needed
+
+Without a layer output in the vertex shader u_blitter clears only the first
+layer of a view. Clear the others one at a time.
+---
+diff --git a/src/gallium/frontends/d3d10umd/OutputMerger.cpp b/src/gallium/frontends/d3d10umd/OutputMerger.cpp
+index 2b8a34f..a5c2c90 100644
+--- a/src/gallium/frontends/d3d10umd/OutputMerger.cpp
++++ b/src/gallium/frontends/d3d10umd/OutputMerger.cpp
+@@ -180,6 +180,30 @@ DestroyRenderTargetView(D3D10DDI_HDEVICE hDevice,                       // IN
+ }
+ 
+ 
++/*
++ * u_blitter clears only the first layer of a surface where the vertex shader
++ * cannot select one (Panfrost): clear the layers one at a time there.
++ */
++template <typename ClearFn>
++static void
++ForEachClearLayer(struct pipe_context *pipe, struct pipe_surface *surface,
++                  ClearFn clear)
++{
++   if (surface->first_layer == surface->last_layer ||
++       pipe->screen->caps.vs_layer_viewport) {
++      clear(surface);
++      return;
++   }
++
++   for (unsigned layer = surface->first_layer; layer <= surface->last_layer; ++layer) {
++      struct pipe_surface one = *surface;
++
++      one.first_layer = one.last_layer = layer;
++      clear(&one);
++   }
++}
++
++
+ /*
+  * ----------------------------------------------------------------------
+  *
+@@ -253,13 +277,15 @@ ClearRenderTargetView(D3D10DDI_HDEVICE hDevice,                      // IN
+       clear_color.f[3] = pColorRGBA[3];
+    }
+ 
+-   pipe->clear_render_target(pipe,
+-                             surface,
+-                             &clear_color,
+-                             0, 0,
+-                             pipe_surface_width(surface),
+-                             pipe_surface_height(surface),
+-                             true);
++   ForEachClearLayer(pipe, surface, [&](struct pipe_surface *one) {
++      pipe->clear_render_target(pipe,
++                                one,
++                                &clear_color,
++                                0, 0,
++                                pipe_surface_width(one),
++                                pipe_surface_height(one),
++                                true);
++   });
+ }
+ 
+ 
+@@ -399,15 +425,17 @@ ClearDepthStencilView(D3D10DDI_HDEVICE hDevice,                      // IN
+       flags |= PIPE_CLEAR_STENCIL;
+    }
+ 
+-   pipe->clear_depth_stencil(pipe,
+-                             surface,
+-                             flags,
+-                             Depth,
+-                             Stencil,
+-                             0, 0,
+-                             pipe_surface_width(surface),
+-                             pipe_surface_height(surface),
+-                             true);
++   ForEachClearLayer(pipe, surface, [&](struct pipe_surface *one) {
++      pipe->clear_depth_stencil(pipe,
++                                one,
++                                flags,
++                                Depth,
++                                Stencil,
++                                0, 0,
++                                pipe_surface_width(one),
++                                pipe_surface_height(one),
++                                true);
++   });
+ }
+ 
+ 
