@@ -76,10 +76,23 @@ jobs:
           name: vulkan-g57-shaders
           path: shaders
 
+  # x64 too: an x64 program on ARM64 (most games) runs emulated and can only
+  # load an x64 driver. Both manifests go into VulkanDriverName; the loader
+  # passes over the one whose DLL it cannot load.
   icd:
-    name: Vulkan ICD for the G57 (ARM64)
+    name: Vulkan ICD for the G57 (${{ matrix.arch }})
     needs: shaders
-    runs-on: windows-11-arm
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            os: windows-11-arm
+            llvm: ARM64
+          - arch: x64
+            os: windows-2022
+            llvm: x64
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -89,7 +102,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-          architecture: arm64
+          architecture: ${{ matrix.arch }}
       - name: Build tools
         shell: pwsh
         run: |
@@ -103,7 +116,7 @@ jobs:
           "LIBPAN_PREBUILT=$pwd\shaders" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
       - uses: ilammy/msvc-dev-cmd@v1
         with:
-          arch: arm64
+          arch: ${{ matrix.arch }}
       - name: Source
         shell: pwsh
         run: |
@@ -129,7 +142,7 @@ jobs:
       - name: Configure
         shell: pwsh
         run: |
-          $cc = Join-Path $env:VCINSTALLDIR 'Tools\Llvm\ARM64\bin\clang-cl.exe'
+          $cc = Join-Path $env:VCINSTALLDIR 'Tools\Llvm\${{ matrix.llvm }}\bin\clang-cl.exe'
           $c = $cc -replace '\\', '/'
           Set-Content -Encoding ascii native.ini "[binaries]`nc = '$c'`ncpp = '$c'`n"
           & $cc --version
@@ -167,29 +180,29 @@ jobs:
           New-Item -ItemType Directory -Force out | Out-Null
           $f = Get-ChildItem build -Recurse -Filter 'vulkan_panfrost.dll' | Select-Object -First 1
           if (-not $f) { Write-Host '::error::vulkan_panfrost.dll was not built'; exit 1 }
-          Copy-Item $f.FullName out\malivk_arm64.dll
-          Copy-Item ($f.FullName -replace '\.dll$', '.pdb') out\malivk_arm64.pdb -ErrorAction SilentlyContinue
-          $imp = @(dumpbin /nologo /dependents out\malivk_arm64.dll | Select-String '^\s+\S+\.dll\s*$' | ForEach-Object { $_.Line.Trim() })
-          Write-Host "::notice title=imports::$($imp -join ', ')"
-          $ex = @(dumpbin /nologo /exports out\malivk_arm64.dll | Select-String ' (vk_icd[A-Za-z]+|vkGetInstanceProcAddr)' | ForEach-Object { $_.Matches[0].Groups[1].Value })
+          Copy-Item $f.FullName out\malivk_${{ matrix.arch }}.dll
+          Copy-Item ($f.FullName -replace '\.dll$', '.pdb') out\malivk_${{ matrix.arch }}.pdb -ErrorAction SilentlyContinue
+          $imp = @(dumpbin /nologo /dependents out\malivk_${{ matrix.arch }}.dll | Select-String '^\s+\S+\.dll\s*$' | ForEach-Object { $_.Line.Trim() })
+          Write-Host "::notice title=imports ${{ matrix.arch }}::$($imp -join ', ')"
+          $ex = @(dumpbin /nologo /exports out\malivk_${{ matrix.arch }}.dll | Select-String ' (vk_icd[A-Za-z]+|vkGetInstanceProcAddr)' | ForEach-Object { $_.Matches[0].Groups[1].Value })
           foreach ($n in 'vk_icdGetInstanceProcAddr', 'vk_icdNegotiateLoaderICDInterfaceVersion', 'vk_icdGetPhysicalDeviceProcAddr') {
             if (-not ($ex -contains $n)) { Write-Host "::error::$n is not exported"; exit 1 }
           }
           $api = (Get-Content mesa\include\vulkan\vulkan_core.h | Select-String '#define VK_HEADER_VERSION (\d+)').Matches[0].Groups[1].Value
-          $m = [ordered]@{ file_format_version = '1.0.1'; ICD = [ordered]@{ library_path = '.\malivk_arm64.dll'; library_arch = '64'; api_version = "1.4.$api" } }
-          $m | ConvertTo-Json | Set-Content -Encoding ascii out\malivk.json
-          cl /nologo /EHsc /O2 /MT /I mesa\include tools\windows\vkprobe.cpp /Fe:out\vkprobe.exe
+          $m = [ordered]@{ file_format_version = '1.0.1'; ICD = [ordered]@{ library_path = '.\malivk_${{ matrix.arch }}.dll'; library_arch = '64'; api_version = "1.4.$api" } }
+          $m | ConvertTo-Json | Set-Content -Encoding ascii out\malivk_${{ matrix.arch }}.json
+          cl /nologo /EHsc /O2 /MT /I mesa\include tools\windows\vkprobe.cpp /Fe:out\vkprobe_${{ matrix.arch }}.exe
           if ($LASTEXITCODE) { Write-Host '::error::vkprobe build failed'; exit 1 }
       - uses: actions/upload-artifact@v4
         with:
-          name: vulkan-g57-arm64
+          name: vulkan-g57-${{ matrix.arch }}
           path: out
       - name: PanVK on the emulated kernel driver
         timeout-minutes: 20
         shell: pwsh
         run: |
-          $exe = (Resolve-Path out\vkprobe.exe).Path
-          $dll = (Resolve-Path out\malivk_arm64.dll).Path
+          $exe = (Resolve-Path out\vkprobe_${{ matrix.arch }}.exe).Path
+          $dll = (Resolve-Path out\malivk_${{ matrix.arch }}.dll).Path
           $env:MALIKM_FAKE = '1'
           $env:MALIKM_FAKE_GPU = 'g57'
           $env:PANVK_DEBUG = 'startup'
@@ -205,12 +218,31 @@ jobs:
             Write-Host "::error title=vkprobe::$e"
             exit 1
           }
-          Write-Host "::notice title=vkprobe::$(@(Get-Content fake.out | Select-Object -First 12) -replace '%', '%25' -join '%0A')"
+          Write-Host "::notice title=vkprobe ${{ matrix.arch }}::$(@(Get-Content fake.out | Select-Object -First 12) -replace '%', '%25' -join '%0A')"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: vulkan-g57-test-log
+          name: vulkan-g57-test-log-${{ matrix.arch }}
           path: |
             fake.out
             fake.err
           if-no-files-found: ignore
+
+  # One download with both, without the debug symbols.
+  package:
+    name: Package (ARM64 and x64)
+    needs: icd
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: vulkan-g57-{arm64,x64}
+          merge-multiple: true
+          path: pack
+      - run: |
+          rm -f pack/*.pdb
+          ls -l pack
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vulkan-g57
+          path: pack

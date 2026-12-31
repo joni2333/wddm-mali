@@ -20,5 +20,7 @@ Patches, applied in order:
 `clc-stubs/` stands in for the shader compilers on Windows: a Linux job
 compiles the shaders, the Windows job copies them.
 
-The design is the one of [docs/VULKAN.md](../docs/VULKAN.md). Nothing here has
-run on a real GPU yet.
+The design is the one of [docs/VULKAN.md](../docs/VULKAN.md), built for ARM64
+and x64. On a Mali-G57 MC2 (MT6789) the ARM64 build passes `vkprobe`: fences,
+events, a buffer fill and copy, an image clear and a window. Nothing more has
+been run on a real GPU.
