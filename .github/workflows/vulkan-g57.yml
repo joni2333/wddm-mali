@@ -34,7 +34,7 @@ jobs:
             libclc-18-dev libllvmspirvlib-18-dev spirv-tools glslang-tools libdrm-dev \
             python3-mako python3-yaml python3-packaging bison flex pkg-config \
             libexpat1-dev zlib1g-dev ninja-build
-          pipx install meson
+          python3 -m pip install --break-system-packages meson
       - name: Source
         run: |
           git init -q mesa
