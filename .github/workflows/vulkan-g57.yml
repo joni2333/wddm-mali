@@ -199,13 +199,13 @@ jobs:
           Get-Content fake.out
           Get-Content fake.err | Select-Object -Last 80
           $kout = (Get-Content fake.out) -join "`n"
-          if ($code -ne 0 -or $kout -notmatch 'Mali-G57') {
-            $e = (@("exit $code") + @(Get-Content fake.out | Select-Object -Last 30) +
+          if ($code -ne 0 -or $kout -notmatch 'device: .*-G57') {
+            $e = (@("exit $code") + @(Get-Content fake.out | Select-Object -First 12) + @(Get-Content fake.out | Select-Object -Last 20) +
                   @(Get-Content fake.err | Select-Object -Last 30)) -replace '%', '%25' -join '%0A'
             Write-Host "::error title=vkprobe::$e"
             exit 1
           }
-          Write-Host "::notice title=vkprobe::$(@(Get-Content fake.out | Select-Object -First 20) -replace '%', '%25' -join '%0A')"
+          Write-Host "::notice title=vkprobe::$(@(Get-Content fake.out | Select-Object -First 12) -replace '%', '%25' -join '%0A')"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
