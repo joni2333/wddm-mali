@@ -1,0 +1,24 @@
+# Vulkan for the Mali-G57 (experimental)
+
+PanVK for Valhall v9 (MediaTek MT6789, Mali-G57 MC2) on this repository's
+libdrm shim, built by `.github/workflows/vulkan-g57.yml`.
+
+The source is the community port
+[JimVulkan/mali-panvk](https://github.com/JimVulkan/mali-panvk) of Mesa
+27.0.0-devel at commit `f43437501d8cd8c0733327adaf87d818d86ce64b`. It targets
+Arm's Android kernel driver; its DRM Panfrost path is what runs here, and that
+path is untested on v9. Mesa is under the MIT licence.
+
+Patches, applied in order:
+
+| Patch | Content |
+|---|---|
+| `0001` | Windows build of the Panfrost compiler and libraries, ported from `mesa-patches/` |
+| `0002` | PanVK on Windows, ported from `mesa-patches/vulkan/` |
+| `0003` | The emulated kernel driver as a G57, for the test on the build runner |
+
+`clc-stubs/` stands in for the shader compilers on Windows: a Linux job
+compiles the shaders, the Windows job copies them.
+
+The design is the one of [docs/VULKAN.md](../docs/VULKAN.md). Nothing here has
+run on a real GPU yet.

@@ -1,0 +1,490 @@
+panvk: Windows on the libdrm shim. The one physical device, the sync provider,
+the Win32 CPU swap chain and a 32 MB tiler heap, ported from this
+repository's mesa-patches/vulkan/.
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+index 8df883772b39dd668c747840ee4ef9d8ffaf45ee..98c7aebb4a394d3558352613cddf09bf3671125d 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+@@ -4,6 +4,9 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#ifdef _WIN32
++#include "posix_time.h"
++#endif
+ #include "drm-uapi/panthor_drm.h"
+ 
+ #include "genxml/cs_builder.h"
+diff --git a/src/panfrost/vulkan/meson.build b/src/panfrost/vulkan/meson.build
+index f49f1e5763cf62b24226cb3907438df578ae4c98..3efaffdf0c6f40d2e7453ee1e0e046ec49527b12 100644
+--- a/src/panfrost/vulkan/meson.build
++++ b/src/panfrost/vulkan/meson.build
+@@ -232,6 +232,26 @@ if with_platform_android
+   libpanvk_files += files('panvk_android.c')
+ endif
+ 
++# Windows (wddm-mali-g52): libdrm is the shim in libpankmod, which drives the
++# Mali through maliwddm. Mesa builds the DRM syncobj support of the Vulkan
++# runtime only with a real libdrm, so the two files are built here, with
++# HAVE_LIBDRM, against the shim's xf86drm.h. panvk_win32.c has the log the
++# shim writes to. The exports come from vulkan_api.def, as for lavapipe.
++panvk_link_whole = []
++if host_machine.system() == 'windows'
++  libpanvk_win32_sync = static_library(
++    'panvk_win32_sync',
++    files('../../vulkan/runtime/vk_drm_syncobj.c', '../../util/u_sync_provider.c',
++          'panvk_win32_sync.c'),
++    include_directories : [inc_include, inc_src],
++    dependencies : [idep_vulkan_util_headers, idep_vulkan_runtime_headers, idep_mesautil],
++    c_args : [no_override_init_args, '-DHAVE_LIBDRM'],
++    gnu_symbol_visibility : 'hidden',
++  )
++  panvk_link_whole += libpanvk_win32_sync
++  libpanvk_files += files('panvk_win32.c')
++endif
++
+ libvulkan_panfrost = shared_library(
+   'vulkan_panfrost',
+   [libpanvk_files, panvk_entrypoints, panvk_tracepoints, panvk_drirc],
+@@ -241,7 +261,8 @@ libvulkan_panfrost = shared_library(
+     inc_panfrost,
+     include_directories('../../amd/vulkan/meta'), # eac_lut.h
+   ],
+-  link_whole : [panvk_per_arch_libs],
++  link_whole : [panvk_per_arch_libs, panvk_link_whole],
++  vs_module_defs : vulkan_api_def,
+   link_with : [
+     libpanfrost_shared,
+     libpanfrost_decode,
+diff --git a/src/panfrost/vulkan/panvk_instance.c b/src/panfrost/vulkan/panvk_instance.c
+index e711743ea1912662ccfc1c44df459b5ffbb25f25..048c473f840c4f3d1cef22a0c8a0573fda342e5f 100644
+--- a/src/panfrost/vulkan/panvk_instance.c
++++ b/src/panfrost/vulkan/panvk_instance.c
+@@ -13,6 +13,7 @@
+ #include <sys/stat.h>
+ 
+ #include "util/build_id.h"
++#include "git_sha1.h"
+ #include "panvk_drirc.h"
+ #include "util/mesa-blake3.h"
+ #include "util/os_misc.h"
+@@ -109,6 +110,13 @@ static const struct vk_instance_extension_table panvk_instance_extensions = {
+    .EXT_surface_maintenance1 = true,
+    .EXT_swapchain_colorspace = true,
+ #endif
++#ifdef VK_USE_PLATFORM_WIN32_KHR
++   /* The Win32 WSI's CPU swap chain (panvk_wsi.c). Not the present-wait and
++    * timing extensions of PANVK_USE_WSI_PLATFORM: that swap chain has none. */
++   .KHR_get_surface_capabilities2 = true,
++   .KHR_surface = true,
++   .KHR_win32_surface = true,
++#endif
+ #ifdef VK_USE_PLATFORM_DISPLAY_KHR
+    .KHR_display = true,
+    .EXT_acquire_drm_display = true,
+@@ -199,6 +207,36 @@ panvk_physical_device_try_create(struct vk_instance *vk_instance,
+    return VK_SUCCESS;
+ }
+ 
++#ifdef _WIN32
++/* No drmGetDevices2 on Windows: the one Mali is the device the libdrm shim
++ * opens (malikm_open in panvk_physical_device.c), described as Linux would
++ * describe it, a platform device with a render node. No Mali, or one panvk
++ * turns down, is no physical device rather than an error. */
++static VkResult
++panvk_enumerate_win32(struct vk_instance *vk_instance)
++{
++   static char render_node[] = "maliwddm";
++   char *nodes[DRM_NODE_MAX] = {0};
++   struct _drmDevice drm_device = {0};
++   struct vk_physical_device *pdevice;
++
++   nodes[DRM_NODE_RENDER] = render_node;
++   drm_device.nodes = nodes;
++   drm_device.available_nodes = 1 << DRM_NODE_RENDER;
++   drm_device.bustype = DRM_BUS_PLATFORM;
++
++   VkResult result =
++      panvk_physical_device_try_create(vk_instance, &drm_device, &pdevice);
++   if (result == VK_ERROR_INCOMPATIBLE_DRIVER)
++      return VK_SUCCESS;
++   if (result != VK_SUCCESS)
++      return result;
++
++   list_addtail(&pdevice->link, &vk_instance->physical_devices.list);
++   return VK_SUCCESS;
++}
++#endif
++
+ static void
+ panvk_destroy_physical_device(struct vk_physical_device *device)
+ {
+@@ -258,6 +296,7 @@ panvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
+    panvk_debug_init();
+    pan_trace_init();
+ 
++#ifndef _WIN32
+    const struct build_id_note *note =
+       build_id_find_nhdr_for_addr(panvk_CreateInstance);
+    if (!note) {
+@@ -270,6 +309,7 @@ panvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
+       return panvk_errorf(NULL, VK_ERROR_INITIALIZATION_FAILED,
+                           "build-id too short.  It needs to be a SHA");
+    }
++#endif
+ 
+    pAllocator = pAllocator ?: vk_default_allocator();
+    instance = vk_zalloc(pAllocator, sizeof(*instance), 8,
+@@ -298,9 +338,13 @@ panvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
+       .priv = &instance->vk.alloc,
+    };
+ 
++#ifdef _WIN32
++   instance->vk.physical_devices.enumerate = panvk_enumerate_win32;
++#else
+    instance->vk.physical_devices.enumerate = panvk_enumerate_kbase;
+    instance->vk.physical_devices.try_create_for_drm =
+       panvk_physical_device_try_create;
++#endif
+    instance->vk.physical_devices.destroy = panvk_destroy_physical_device;
+ 
+    /* vk_errorf only logs in debug builds; startup debugging wants the reason a device failed. */
+@@ -312,7 +356,17 @@ panvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
+    VG(VALGRIND_CREATE_MEMPOOL(instance, 0, false));
+ 
+    STATIC_ASSERT(sizeof(instance->driver_build_sha) == BLAKE3_KEY_LEN);
++#ifdef _WIN32
++   /* A PE file has no ELF build-id note. The version and the git commit
++    * name the build instead: driverUUID and the pipeline cache key change
++    * with every Mesa release or commit the package is built from. */
++   {
++      static const char id[] = "panvk " PACKAGE_VERSION MESA_GIT_SHA1 " " __DATE__ " " __TIME__;
++      _mesa_blake3_compute(id, sizeof(id) - 1, instance->driver_build_sha);
++   }
++#else
+    copy_build_id_to_sha1(instance->driver_build_sha, note);
++#endif
+ 
+    *pInstance = panvk_instance_to_handle(instance);
+ 
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index 79c25a98bb37270d303e9a1728a184e840d8c59f..d50892f86fbe4d0e240429be582a3cae0e54e6c3 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -12,6 +12,11 @@
+  */
+ 
+ #include <sys/stat.h>
++#ifdef _WIN32
++#include <io.h>
++#include <fcntl.h>
++#include <string.h>
++#endif
+ 
+ #include "util/detect_os.h"
+ 
+@@ -93,7 +98,20 @@ create_kmod_dev(struct panvk_physical_device *device,
+     * the node itself. */
+    const char *path =
+       drm_device ? drm_device->nodes[DRM_NODE_RENDER] : PANVK_KBASE_PATH;
++#ifdef _WIN32
++   /* The libdrm shim's fd: maliwddm through D3DKMT (or malikm). In CI,
++    * MALIKM_FAKE makes the shim emulate the kernel driver in-process, on
++    * any fd. The Vulkan driver wants syncobjs with a state of their own;
++    * see malikm_syncobj_state in the shim. */
++   int fd = malikm_open();
++   if (fd < 0 && os_get_option("MALIKM_FAKE") &&
++       strcmp(os_get_option("MALIKM_FAKE"), "0") != 0)
++      fd = _open("NUL", _O_RDWR);
++   if (fd >= 0)
++      malikm_syncobj_state(1);
++#else
+    int fd = open(path, O_RDWR | O_CLOEXEC);
++#endif
+    if (fd < 0) {
+       return panvk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
+                           "failed to open device '%s'", path);
+@@ -126,6 +144,12 @@ get_drm_device_ids(struct panvk_physical_device *device,
+                    const struct panvk_instance *instance,
+                    drmDevicePtr drm_device)
+ {
++#ifdef _WIN32
++   /* No device nodes: VK_EXT_physical_device_drm reports none. */
++   device->drm.render_rdev = 0;
++   device->drm.primary_rdev = 0;
++   return VK_SUCCESS;
++#endif
+    struct stat st;
+ 
+    /* kbase again: there is no render node, so the identity comes from the mali node itself and
+@@ -330,9 +354,15 @@ get_device_heaps(struct panvk_physical_device *device,
+    int host_coherent_not_cached_idx = -1;
+    int host_cached_not_coherent_idx = -1;
+ 
+-   const uint64_t heap_size =
++   uint64_t heap_size =
+       os_get_gpu_heap_size(instance->drirc.misc.heap_memory_percent,
+                            &instance->drirc.misc.heap_memory_percent);
++#ifdef _WIN32
++   /* maliwddm has one aperture segment of 1 GB for every process on the
++    * machine (MW_SEGMENT_SIZE), DWM's buffers included: a heap sized from
++    * system memory would promise what VidMm cannot make resident. */
++   heap_size = MIN2(heap_size, 1ull << 30);
++#endif
+ 
+    device->memory.heap_count = 1;
+    device->memory.heaps[0] = (VkMemoryHeap){
+@@ -606,6 +636,15 @@ panvk_physical_device_init(struct panvk_physical_device *device,
+ 
+    device->vk.supported_sync_types = device->sync_types;
+ 
++#ifdef _WIN32
++   /* The Vulkan loader matches physical devices to DXGI adapters by LUID
++    * (vk_icdEnumerateAdapterPhysicalDevices). */
++   if (malikm_adapter_luid(device->vk.properties.deviceLUID)) {
++      device->vk.properties.deviceLUIDValid = true;
++      device->vk.properties.deviceNodeMask = 1;
++   }
++#endif
++
+    result = panvk_wsi_init(device);
+    if (result != VK_SUCCESS)
+       goto fail;
+diff --git a/src/panfrost/vulkan/panvk_vX_device.c b/src/panfrost/vulkan/panvk_vX_device.c
+index eb5451cf879df9e21adf9c6a6d31097da083ff30..1e9e80ecc259fc229b3e58c6e9b778ed0e17a2e1 100644
+--- a/src/panfrost/vulkan/panvk_vX_device.c
++++ b/src/panfrost/vulkan/panvk_vX_device.c
+@@ -739,12 +739,21 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
+    }
+ #endif
+ 
++#ifdef _WIN32
++   /* maliwddm has no grow-on-fault, the heap is allocated whole, and its one
++    * aperture segment is 1 GB for the whole machine. 32 MB is what the
++    * Direct3D and OpenGL drivers use. */
++   const size_t tiler_heap_size = 32 * 1024 * 1024;
++#else
++   const size_t tiler_heap_size = 128 * 1024 * 1024;
++#endif
++
+ #if PAN_ARCH <= 9
+    /* Separate BOs, not halves of one: a grow-on-fault heap is committed from its start up to the
+     * faulting page, so a second half would commit the whole first one. */
+    for (unsigned i = 0; i < (pan_kmod_dev_is_kbase(device->kmod.dev) ? 2 : 1); i++) {
+       result = panvk_priv_bo_create(
+-         device, 128 * 1024 * 1024,
++         device, tiler_heap_size,
+          PAN_KMOD_BO_FLAG_NO_MMAP | PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT,
+          VK_SYSTEM_ALLOCATION_SCOPE_DEVICE, &device->tiler_heap[i]);
+       if (result != VK_SUCCESS)
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index 7c1e55556623507bed5b38105fd542619f33a0f6..9b85d6fa8a4eb35f99bcb94a74defa60c1d30a56 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -127,6 +127,9 @@ panvk_per_arch(get_physical_device_extensions)(
+       .KHR_shader_untyped_pointers = PAN_ARCH >= 9,
+       .KHR_spirv_1_4 = true,
+       .KHR_storage_buffer_storage_class = true,
++#ifdef VK_USE_PLATFORM_WIN32_KHR
++      .KHR_swapchain = true,
++#endif
+ #ifdef PANVK_USE_WSI_PLATFORM
+       .KHR_incremental_present = true,
+       .KHR_present_id = true,
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index f9108f11b241730e2f8c3cca9b6a0d4e283ec629..b999afae367f21b7d8148d6b401f0d020dafaf14 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -9,6 +9,9 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#ifdef _WIN32
++#include "util/strndup.h"
++#endif
+ #include "genxml/gen_macros.h"
+ 
+ #include "panvk_cmd_buffer.h"
+diff --git a/src/panfrost/vulkan/panvk_win32.c b/src/panfrost/vulkan/panvk_win32.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..737d14080a1db8b7d0cd640cf619da230c00c32e
+--- /dev/null
++++ b/src/panfrost/vulkan/panvk_win32.c
+@@ -0,0 +1,85 @@
++/*
++ * Copyright 2026 wddm-mali-g52
++ * SPDX-License-Identifier: MIT
++ *
++ * What the libdrm shim (win32-compat/malikm_drm.c in wddm-mali-g52) calls
++ * that the Direct3D UMD and the OpenGL ICD define in their own frontends:
++ * the log, and the slow-operation log, which is off here.
++ *
++ * The log goes to OutputDebugString and, when the directory C:\mali\log
++ * exists, to C:\mali\log\<program>-<pid>-vk.txt, as the other two drivers do.
++ */
++
++#include <windows.h>
++#include <stdarg.h>
++#include <stdint.h>
++#include <stdio.h>
++
++static void
++panvk_win32_log_append(const char *buf, int len)
++{
++   static HANDLE log = NULL;
++   DWORD done;
++
++   if (log == NULL) {
++      HANDLE f = INVALID_HANDLE_VALUE;
++      if (GetFileAttributesA("C:\\mali\\log") != INVALID_FILE_ATTRIBUTES) {
++         char exe[MAX_PATH], path[MAX_PATH];
++         const char *base = exe;
++         DWORD n = GetModuleFileNameA(NULL, exe, sizeof exe);
++         exe[n < sizeof exe ? n : sizeof exe - 1] = 0;
++         for (const char *c = exe; *c; c++)
++            if (*c == '\\' || *c == '/')
++               base = c + 1;
++         snprintf(path, sizeof path, "C:\\mali\\log\\%s-%lu-vk.txt", base,
++                  (unsigned long)GetCurrentProcessId());
++         f = CreateFileA(path, FILE_APPEND_DATA,
++                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                         NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
++      }
++      if (InterlockedCompareExchangePointer((PVOID volatile *)&log, f, NULL) != NULL &&
++          f != INVALID_HANDLE_VALUE)
++         CloseHandle(f);
++   }
++   if (log != INVALID_HANDLE_VALUE)
++      WriteFile(log, buf, (DWORD)len, &done, NULL);
++}
++
++void
++DebugPrintf(const char *format, ...)
++{
++   char buf[2048];
++   int off, len;
++   va_list ap;
++
++   off = snprintf(buf, sizeof buf, "%10lu %5lu ", (unsigned long)GetTickCount(),
++                  (unsigned long)GetCurrentThreadId());
++   va_start(ap, format);
++   len = vsnprintf(buf + off, sizeof buf - off, format, ap);
++   va_end(ap);
++   if (len < 0)
++      return;
++   if (len > (int)(sizeof buf - off - 1))
++      len = (int)(sizeof buf - off - 1);
++   OutputDebugStringA(buf + off);
++   panvk_win32_log_append(buf, off + len);
++}
++
++uint64_t
++mali_slow_now(void)
++{
++   return 0;
++}
++
++uint64_t
++mali_slow_over(uint64_t t0)
++{
++   (void)t0;
++   return 0;
++}
++
++void
++mali_slow_log(uint64_t ticks, const char *op, const char *fmt, ...)
++{
++   (void)ticks; (void)op; (void)fmt;
++}
+diff --git a/src/panfrost/vulkan/panvk_win32_sync.c b/src/panfrost/vulkan/panvk_win32_sync.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..26646924fc3ec80ef8451cbd1086f1d6c2a06008
+--- /dev/null
++++ b/src/panfrost/vulkan/panvk_win32_sync.c
+@@ -0,0 +1,19 @@
++/*
++ * Copyright 2026 wddm-mali-g52
++ * SPDX-License-Identifier: MIT
++ *
++ * Built with HAVE_LIBDRM, with the DRM syncobj code of the Vulkan runtime
++ * (src/panfrost/vulkan/meson.build): the libdrm sync provider, over the
++ * libdrm shim, for panvk files built without HAVE_LIBDRM, where
++ * util_sync_provider_drm() is an inline that returns NULL.
++ */
++
++#include "util/u_sync_provider.h"
++
++struct util_sync_provider *panvk_win32_sync_provider(int drm_fd);
++
++struct util_sync_provider *
++panvk_win32_sync_provider(int drm_fd)
++{
++   return util_sync_provider_drm(drm_fd);
++}
+diff --git a/src/panfrost/vulkan/panvk_wsi.c b/src/panfrost/vulkan/panvk_wsi.c
+index 5a6a85291b07603a824174bca2d8e1372fa64af7..ea75dabdf47b67c0c81fd307f09fc2306a6a3fec 100644
+--- a/src/panfrost/vulkan/panvk_wsi.c
++++ b/src/panfrost/vulkan/panvk_wsi.c
+@@ -31,6 +31,9 @@ panvk_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
+ static bool
+ panvk_can_present_on_device(VkPhysicalDevice pdevice, int fd)
+ {
++#ifdef _WIN32
++   return true;
++#endif
+    drmDevicePtr device;
+    if (drmGetDevice2(fd, 0, &device) != 0)
+       return false;
+@@ -50,11 +53,22 @@ panvk_wsi_init(struct panvk_physical_device *physical_device)
+       to_panvk_instance(physical_device->vk.instance);
+    VkResult result;
+ 
++   /* Windows: no D3D12 queue, so the Win32 WSI takes its CPU swap chain:
++    * each image is copied by the GPU into a host-visible buffer, which is
++    * blitted to the window with GDI. sw_device makes the present wait for
++    * that copy's fence before reading the buffer, keeps the WSI from asking
++    * for dma-buf exports, and skips creating a DXGI factory and a
++    * DirectComposition device that would go unused. */
++#ifdef _WIN32
++   const bool sw_device = true;
++#else
++   const bool sw_device = false;
++#endif
+    result = wsi_device_init(&physical_device->wsi_device,
+                             panvk_physical_device_to_handle(physical_device),
+                             panvk_wsi_proc_addr, &instance->vk.alloc, -1,
+                             &instance->drirc.options,
+-                            &(struct wsi_device_options){.sw_device = false});
++                            &(struct wsi_device_options){.sw_device = sw_device});
+    if (result != VK_SUCCESS)
+       return result;
+ 
+diff --git a/src/vulkan/runtime/vk_image.c b/src/vulkan/runtime/vk_image.c
+index a8bbaddd64c795526264922ec82163eb1e457c71..e0c090dbafe036675a6282062a6b0e85a84fea06 100644
+--- a/src/vulkan/runtime/vk_image.c
++++ b/src/vulkan/runtime/vk_image.c
+@@ -111,7 +111,7 @@ vk_image_init(struct vk_device *device,
+       vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA);
+    image->wsi_legacy_scanout = wsi_info && wsi_info->scanout;
+ 
+-#if DETECT_OS_LINUX || DETECT_OS_BSD
++#if DETECT_OS_LINUX || DETECT_OS_BSD || DETECT_OS_WINDOWS
+    image->drm_format_mod = ((1ULL << 56) - 1) /* DRM_FORMAT_MOD_INVALID */;
+ #endif
+ 
+diff --git a/src/vulkan/runtime/vk_image.h b/src/vulkan/runtime/vk_image.h
+index 4518281076ff86ced2d79891a118ca78f79f805d..e21836ad33b3abfd5f5de270b7c94e34676001ae 100644
+--- a/src/vulkan/runtime/vk_image.h
++++ b/src/vulkan/runtime/vk_image.h
+@@ -80,7 +80,9 @@ struct vk_image {
+    /* wsi_image_create_info::scanout */
+    bool wsi_legacy_scanout;
+ 
+-#if DETECT_OS_LINUX || DETECT_OS_BSD
++/* Windows: panvk on wddm-mali-g52 keeps its tiling (linear, u-interleaved,
++ * AFBC) as a DRM modifier, as on Linux. */
++#if DETECT_OS_LINUX || DETECT_OS_BSD || DETECT_OS_WINDOWS
+    /* VK_EXT_drm_format_modifier
+     *
+     * Initialized by vk_image_create/init() to DRM_FORMAT_MOD_INVALID.  It's

@@ -1,0 +1,210 @@
+# SPDX-License-Identifier: GPL-2.0
+name: Vulkan G57
+
+# Vulkan for the Mali-G57 (Valhall v9, the MT6789): the community PanVK tree
+# (vulkan-g57/README.md) built natively for Windows ARM64 on the same libdrm
+# shim as the Direct3D UMD. Separate from the Mesa workflow, which builds
+# Mesa 26.2.
+
+on:
+  push:
+    paths:
+      - '.github/workflows/vulkan-g57.yml'
+      - 'vulkan-g57/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PANVK_URL: https://github.com/JimVulkan/mali-panvk.git
+  PANVK_REV: f43437501d8cd8c0733327adaf87d818d86ce64b
+  VKHEADERS_TAG: v1.4.370
+
+jobs:
+  shaders:
+    name: Shaders (Linux)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm-18-dev libclang-18-dev libclang-cpp18-dev \
+            libclc-18-dev libllvmspirvlib-18-dev spirv-tools glslang-tools libdrm-dev \
+            python3-mako python3-yaml python3-packaging bison flex pkg-config \
+            libexpat1-dev zlib1g-dev ninja-build
+          pipx install meson
+      - name: Source
+        run: |
+          git init -q mesa
+          git -C mesa fetch -q --depth 1 "$PANVK_URL" "$PANVK_REV"
+          git -C mesa checkout -q FETCH_HEAD
+          for p in vulkan-g57/000[12]-*.patch; do
+            echo "applying $p"
+            git -C mesa apply --whitespace=nowarn "$PWD/$p"
+          done
+      - name: Shaders
+        run: |
+          set -o pipefail
+          fail() {
+            msg=$(grep -E 'error|FAILED|ERROR' "$1" | head -60 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error title=$2::${msg:-see the log}"
+            exit 1
+          }
+          meson setup build mesa -Dbuildtype=release -Dgallium-drivers= \
+            -Dvulkan-drivers=panfrost -Dplatforms= -Dglx=disabled -Degl=disabled \
+            -Dgbm=disabled -Dllvm=enabled -Dmesa-clc=enabled -Dvideo-codecs= \
+            -Dbuild-tests=false > meson.log 2>&1 || { tail -40 meson.log; fail meson.log 'meson setup'; }
+          spvh=$(ninja -C build -t commands src/panfrost/vulkan/libvulkan_panfrost.so |
+                   grep glslangValidator | grep -oE -- '-o +[^ ]+' | awk '{print $2}')
+          t=$spvh
+          for a in 6 7 9 10 11 12 13 14; do
+            t="$t src/panfrost/libpan/libpan_v$a.spv src/panfrost/libpan/libpan_v$a.cpp"
+          done
+          t="$t src/poly/cl/libpoly.spv src/poly/cl/libpoly.cpp"
+          ninja -C build $t 2>&1 | tee ninja.log || fail ninja.log 'shader build'
+          mkdir shaders
+          for f in $spvh; do cp "build/$f" shaders/; done
+          cp build/src/panfrost/libpan/libpan_v*.{spv,cpp,h} shaders/
+          cp build/src/poly/cl/libpoly.{spv,cpp,h} shaders/
+          ls shaders
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vulkan-g57-shaders
+          path: shaders
+
+  icd:
+    name: Vulkan ICD for the G57 (ARM64)
+    needs: shaders
+    runs-on: windows-11-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: vulkan-g57-shaders
+          path: shaders
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: arm64
+      - name: Build tools
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install meson ninja mako pyyaml packaging
+          $u = 'https://github.com/lexxmark/winflexbison/releases/download/v2.5.25/win_flex_bison-2.5.25.zip'
+          Invoke-WebRequest $u -OutFile wfb.zip
+          Expand-Archive wfb.zip -DestinationPath C:\winflexbison
+          "C:\winflexbison" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          "$pwd\vulkan-g57\clc-stubs" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          "LIBPAN_PREBUILT=$pwd\shaders" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: arm64
+      - name: Source
+        shell: pwsh
+        run: |
+          git init -q mesa
+          git -C mesa config core.autocrlf false
+          git -C mesa fetch -q --depth 1 $env:PANVK_URL $env:PANVK_REV
+          git -C mesa checkout -q FETCH_HEAD
+          Copy-Item -Recurse win32-compat mesa\include\win32-compat
+          Copy-Item include\malikm_ioctl.h mesa\include\win32-compat\
+          Copy-Item include\maliwddm_abi.h mesa\include\win32-compat\
+          foreach ($p in Get-ChildItem vulkan-g57 -Filter *.patch | Sort-Object Name) {
+            Write-Host "applying $($p.Name)"
+            git -C mesa apply --whitespace=nowarn $p.FullName
+            if ($LASTEXITCODE) { Write-Host "::error::patch failed: $($p.Name)"; exit 1 }
+          }
+          # The community tree left out the Windows part of the Vulkan headers.
+          $h = "https://raw.githubusercontent.com/KhronosGroup/Vulkan-Headers/$env:VKHEADERS_TAG/include/vulkan/vulkan_win32.h"
+          Invoke-WebRequest $h -OutFile mesa\include\vulkan\vulkan_win32.h
+      - name: Configure
+        shell: pwsh
+        run: |
+          $cc = Join-Path $env:VCINSTALLDIR 'Tools\Llvm\ARM64\bin\clang-cl.exe'
+          $c = $cc -replace '\\', '/'
+          Set-Content -Encoding ascii native.ini "[binaries]`nc = '$c'`ncpp = '$c'`n"
+          & $cc --version
+          meson setup build mesa --backend=ninja --native-file native.ini `
+            -Dbuildtype=debugoptimized -Db_vscrt=mt -Dzlib:default_library=static `
+            -Dplatforms=windows '-Dgallium-drivers=' -Dmesa-clc=system `
+            '-Dvulkan-drivers=panfrost' -Dllvm=disabled `
+            -Dopengl=false -Dgles1=disabled -Dgles2=disabled `
+            -Degl=disabled -Dglx=disabled -Dgbm=disabled `
+            '-Dvideo-codecs=' -Dmicrosoft-clc=disabled -Dspirv-to-dxil=false `
+            -Dzstd=disabled -Dshader-cache=disabled -Dbuild-tests=false `
+            '-Dc_args=-DHAVE_FUNC_ATTRIBUTE_PACKED -D_wassert=mali_wassert' '-Dcpp_args=-DHAVE_FUNC_ATTRIBUTE_PACKED -D_wassert=mali_wassert' 2>&1 | Tee-Object meson.log
+          if ($LASTEXITCODE) {
+            $e = @(Get-Content meson.log | Select-Object -Last 30) -join '%0A'
+            Write-Host "::error title=meson setup::$e"
+            exit 1
+          }
+      - name: Build
+        shell: pwsh
+        run: |
+          ninja -C build -k 0 2>&1 | Tee-Object build.log
+          if ($LASTEXITCODE) {
+            # The log is not readable from outside the runner's storage, the
+            # annotations are: the distinct error lines go there.
+            $lines = @(Select-String -Path build.log -Pattern ' error[ :]| error C| error LNK|fatal error|undefined symbol|^FAILED:|^ERROR' |
+                       ForEach-Object { $_.Line -replace '^.*?(\.\./mesa/|mesa\\)', '' -replace '%', '%25' } |
+                       ForEach-Object { if ($_.Length -gt 260) { $_.Substring(0, 260) } else { $_ } } |
+                       Select-Object -Unique)
+            for ($i = 0; $i -lt [Math]::Min($lines.Count, 360); $i += 40) {
+              $block = $lines[$i..([Math]::Min($i + 39, $lines.Count - 1))] -join '%0A'
+              Write-Host "::error title=build $i of $($lines.Count)::$block"
+            }
+            exit 1
+          }
+          New-Item -ItemType Directory -Force out | Out-Null
+          $f = Get-ChildItem build -Recurse -Filter 'vulkan_panfrost.dll' | Select-Object -First 1
+          if (-not $f) { Write-Host '::error::vulkan_panfrost.dll was not built'; exit 1 }
+          Copy-Item $f.FullName out\malivk_arm64.dll
+          Copy-Item ($f.FullName -replace '\.dll$', '.pdb') out\malivk_arm64.pdb -ErrorAction SilentlyContinue
+          $imp = @(dumpbin /nologo /dependents out\malivk_arm64.dll | Select-String '^\s+\S+\.dll\s*$' | ForEach-Object { $_.Line.Trim() })
+          Write-Host "::notice title=imports::$($imp -join ', ')"
+          $ex = @(dumpbin /nologo /exports out\malivk_arm64.dll | Select-String ' (vk_icd[A-Za-z]+|vkGetInstanceProcAddr)' | ForEach-Object { $_.Matches[0].Groups[1].Value })
+          foreach ($n in 'vk_icdGetInstanceProcAddr', 'vk_icdNegotiateLoaderICDInterfaceVersion', 'vk_icdGetPhysicalDeviceProcAddr') {
+            if (-not ($ex -contains $n)) { Write-Host "::error::$n is not exported"; exit 1 }
+          }
+          $api = (Get-Content mesa\include\vulkan\vulkan_core.h | Select-String '#define VK_HEADER_VERSION (\d+)').Matches[0].Groups[1].Value
+          $m = [ordered]@{ file_format_version = '1.0.1'; ICD = [ordered]@{ library_path = '.\malivk_arm64.dll'; library_arch = '64'; api_version = "1.4.$api" } }
+          $m | ConvertTo-Json | Set-Content -Encoding ascii out\malivk.json
+          cl /nologo /EHsc /O2 /MT /I mesa\include tools\windows\vkprobe.cpp /Fe:out\vkprobe.exe
+          if ($LASTEXITCODE) { Write-Host '::error::vkprobe build failed'; exit 1 }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vulkan-g57-arm64
+          path: out
+      - name: PanVK on the emulated kernel driver
+        timeout-minutes: 20
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path out\vkprobe.exe).Path
+          $dll = (Resolve-Path out\malivk_arm64.dll).Path
+          $env:MALIKM_FAKE = '1'
+          $env:MALIKM_FAKE_GPU = 'g57'
+          $env:PANVK_DEBUG = 'startup'
+          $p = Start-Process -FilePath $exe -ArgumentList "`"$dll`" --emulated --window 3" -NoNewWindow -PassThru `
+                 -RedirectStandardOutput fake.out -RedirectStandardError fake.err
+          if (-not $p.WaitForExit(300000)) { Stop-Process -Id $p.Id -Force; $code = 'hang' } else { $code = $p.ExitCode }
+          Get-Content fake.out
+          Get-Content fake.err | Select-Object -Last 80
+          $kout = (Get-Content fake.out) -join "`n"
+          if ($code -ne 0 -or $kout -notmatch 'Mali-G57') {
+            $e = (@("exit $code") + @(Get-Content fake.out | Select-Object -Last 30) +
+                  @(Get-Content fake.err | Select-Object -Last 30)) -replace '%', '%25' -join '%0A'
+            Write-Host "::error title=vkprobe::$e"
+            exit 1
+          }
+          Write-Host "::notice title=vkprobe::$(@(Get-Content fake.out | Select-Object -First 20) -replace '%', '%25' -join '%0A')"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vulkan-g57-test-log
+          path: |
+            fake.out
+            fake.err
+          if-no-files-found: ignore

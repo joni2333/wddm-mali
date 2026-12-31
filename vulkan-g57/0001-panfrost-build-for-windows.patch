@@ -1,0 +1,1480 @@
+Mesa build and Panfrost compiler: Windows on ARM64 (clang-cl) on the community
+Mali-G57 tree. Ported from this repository's mesa-patches/, plus stubs for the
+Arm kbase backend, which Windows does not have.
+
+diff --git a/include/meson.build b/include/meson.build
+index 9a8d6834f5932a8e8f8541feaa59945cec5b7db6..c388cd22758cf11f34987b77f808ae998219fbc6 100644
+--- a/include/meson.build
++++ b/include/meson.build
+@@ -3,6 +3,12 @@
+ 
+ inc_include = [include_directories('.')]
+ 
++# Panfrost on Windows: the POSIX and libdrm headers it includes unconditionally
++# (win32-compat in wddm-mali, copied here by its CI).
++if host_machine.system() == 'windows' and get_option('vulkan-drivers').contains('panfrost')
++  inc_include += [include_directories('win32-compat')]
++endif
++
+ # Most things assume that Android headers are in the default include
+ # path when compiling for Android so add the stub headers to
+ # inc_include when using the stub.
+diff --git a/src/panfrost/clc/pan_compile.c b/src/panfrost/clc/pan_compile.c
+index 2502b986d478c90040c51f2e169036bf1b277628..247787bbbf455a515ba7195e79d114571981849c 100644
+--- a/src/panfrost/clc/pan_compile.c
++++ b/src/panfrost/clc/pan_compile.c
+@@ -288,7 +288,12 @@ main(int argc, const char **argv)
+       goto err_out;
+    }
+ 
++#ifdef _WIN32
++   /* Binary mode, or the CRT rewrites line endings inside the SPIR-V. */
++   int fd = open(input_spirv_path, O_RDONLY | O_BINARY);
++#else
+    int fd = open(input_spirv_path, O_RDONLY);
++#endif
+    if (fd < 0) {
+       fprintf(stderr, "Failed to open %s\n", input_spirv_path);
+       goto input_spirv_open_failed;
+@@ -302,7 +307,17 @@ main(int argc, const char **argv)
+       goto input_spirv_open_failed;
+    }
+ 
++#ifdef _WIN32
++   /* No file mapping on Windows here: read the whole file instead. */
++   void *spirv_map = malloc(spirv_len);
++   if (spirv_map == NULL || lseek(fd, 0, SEEK_SET) != 0 ||
++       read(fd, spirv_map, (unsigned)spirv_len) != spirv_len) {
++      free(spirv_map);
++      spirv_map = MAP_FAILED;
++   }
++#else
+    const void *spirv_map = mmap(NULL, spirv_len, PROT_READ, MAP_PRIVATE, fd, 0);
++#endif
+    close(fd);
+ 
+    if (spirv_map == MAP_FAILED) {
+diff --git a/src/panfrost/compiler/bifrost/bi_opcodes.h.py b/src/panfrost/compiler/bifrost/bi_opcodes.h.py
+index 30cf720a34cb2a5cec35f8f88df1b784e61be0d5..13092d9842dd062508c097359ce87b77781099a9 100644
+--- a/src/panfrost/compiler/bifrost/bi_opcodes.h.py
++++ b/src/panfrost/compiler/bifrost/bi_opcodes.h.py
+@@ -61,9 +61,9 @@ enum bi_size {
+ struct bi_op_props {
+         const char *name;
+ 
+-        enum bifrost_message_type message : 4;
+-        enum bi_size size : 3;
+-        enum bi_sr_count sr_count : 3;
++        unsigned message : 4; /* enum bifrost_message_type */
++        unsigned size : 3; /* enum bi_size */
++        unsigned sr_count : 3; /* enum bi_sr_count */
+         bool sr_read : 1;
+         bool sr_write : 1;
+         bool last : 1;
+diff --git a/src/panfrost/compiler/bifrost/bi_spill_ssa.c b/src/panfrost/compiler/bifrost/bi_spill_ssa.c
+index d9d24f6e0c69e37816c149e221ad9d1bffadadd6..89407e257c683f8518a9897990109d01eeea5218 100644
+--- a/src/panfrost/compiler/bifrost/bi_spill_ssa.c
++++ b/src/panfrost/compiler/bifrost/bi_spill_ssa.c
+@@ -6,6 +6,7 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include "c99_alloca.h"
+ #include "util/bitset.h"
+ #include "util/hash_table.h"
+ #include "util/ralloc.h"
+@@ -511,8 +512,15 @@ cmp_dist(const void *left_, const void *right_, void *ctx_)
+ 
+    if (remat_left != remat_right)
+       return remat_left ? 1 : -1;
+-   else
++   else if (ldist != rdist)
+       return (ldist > rdist) - (ldist < rdist);
++
++   /* Equal distances: order by node, so the order does not depend on the C
++    * library's qsort, which leaves the order of equal elements unspecified.
++    * glibc's and the UCRT's differ, and the same shader came out spilled
++    * differently by a Linux and a Windows build.
++    */
++   return (left->node > right->node) - (left->node < right->node);
+ }
+ 
+ /*
+diff --git a/src/panfrost/compiler/bifrost/bifrost.h b/src/panfrost/compiler/bifrost/bifrost.h
+index 9f98d118e74011a6332aaf184a0a6954d6cfff6d..cdefafca9c20219d614991a85ba65dfcc5651380 100644
+--- a/src/panfrost/compiler/bifrost/bifrost.h
++++ b/src/panfrost/compiler/bifrost/bifrost.h
+@@ -13,6 +13,8 @@
+ #include <stdint.h>
+ #include <string.h>
+ 
++#include "util/macros.h"
++
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+@@ -103,7 +105,7 @@ struct bifrost_header {
+    unsigned zero1 : 5;
+ 
+    /* Flush-to-zero mode, leave zero for GL */
+-   enum bifrost_ftz flush_to_zero : 2;
++   unsigned flush_to_zero : 2; /* enum bifrost_ftz */
+ 
+    /* Convert any infinite result of any floating-point operation to the
+     * biggest representable number */
+@@ -113,11 +115,11 @@ struct bifrost_header {
+    unsigned suppress_nan : 1;
+ 
+    /* Floating-point excception handling mode */
+-   enum bifrost_exceptions float_exceptions : 2;
++   unsigned float_exceptions : 2; /* enum bifrost_exceptions */
+ 
+    /* Enum describing the flow control, which matters for handling
+     * divergence and reconvergence efficiently */
+-   enum bifrost_flow flow_control : 3;
++   unsigned flow_control : 3; /* enum bifrost_flow */
+ 
+    /* Reserved */
+    unsigned zero2 : 1;
+@@ -143,9 +145,34 @@ struct bifrost_header {
+    unsigned dependency_wait : 8;
+    unsigned dependency_slot : 3;
+ 
+-   enum bifrost_message_type message_type      : 5;
+-   enum bifrost_message_type next_message_type : 5;
+-} __attribute__((packed));
++   unsigned message_type      : 5; /* enum bifrost_message_type */
++   unsigned next_message_type : 5; /* enum bifrost_message_type */
++} PACKED;
++
++/* Packs struct bifrost_header in GCC's packed, LSB-first bitfield layout, which is the
++ * hardware encoding. MSVC lays mixed-type bitfields out differently, so the
++ * encoding must not depend on the struct's in-memory layout. */
++static inline uint64_t
++bifrost_header_pack(const struct bifrost_header *f)
++{
++   uint64_t v = 0;
++   v |= ((uint64_t)f->zero1 & 0x1full) << 0;
++   v |= ((uint64_t)f->flush_to_zero & 0x3ull) << 5;
++   v |= ((uint64_t)f->suppress_inf & 0x1ull) << 7;
++   v |= ((uint64_t)f->suppress_nan & 0x1ull) << 8;
++   v |= ((uint64_t)f->float_exceptions & 0x3ull) << 9;
++   v |= ((uint64_t)f->flow_control & 0x7ull) << 11;
++   v |= ((uint64_t)f->zero2 & 0x1ull) << 14;
++   v |= ((uint64_t)f->terminate_discarded_threads & 0x1ull) << 15;
++   v |= ((uint64_t)f->next_clause_prefetch & 0x1ull) << 16;
++   v |= ((uint64_t)f->staging_barrier & 0x1ull) << 17;
++   v |= ((uint64_t)f->staging_register & 0x3full) << 18;
++   v |= ((uint64_t)f->dependency_wait & 0xffull) << 24;
++   v |= ((uint64_t)f->dependency_slot & 0x7ull) << 32;
++   v |= ((uint64_t)f->message_type & 0x1full) << 35;
++   v |= ((uint64_t)f->next_message_type & 0x1full) << 40;
++   return (uint64_t)v;
++}
+ 
+ enum bifrost_packed_src {
+    BIFROST_SRC_PORT0 = 0,
+@@ -161,12 +188,12 @@ enum bifrost_packed_src {
+ struct bifrost_fma_inst {
+    unsigned src0 : 3;
+    unsigned op   : 20;
+-} __attribute__((packed));
++} PACKED;
+ 
+ struct bifrost_add_inst {
+    unsigned src0 : 3;
+    unsigned op   : 17;
+-} __attribute__((packed));
++} PACKED;
+ 
+ enum branch_bit_size {
+    BR_SIZE_32 = 0,
+@@ -195,7 +222,23 @@ struct bifrost_regs {
+    unsigned reg0    : 5;
+    unsigned reg1    : 6;
+    unsigned ctrl    : 4;
+-} __attribute__((packed));
++} PACKED;
++
++/* Packs struct bifrost_regs in GCC's packed, LSB-first bitfield layout, which is the
++ * hardware encoding. MSVC lays mixed-type bitfields out differently, so the
++ * encoding must not depend on the struct's in-memory layout. */
++static inline uint64_t
++bifrost_regs_pack(const struct bifrost_regs *f)
++{
++   uint64_t v = 0;
++   v |= ((uint64_t)f->fau_idx & 0xffull) << 0;
++   v |= ((uint64_t)f->reg3 & 0x3full) << 8;
++   v |= ((uint64_t)f->reg2 & 0x3full) << 14;
++   v |= ((uint64_t)f->reg0 & 0x1full) << 20;
++   v |= ((uint64_t)f->reg1 & 0x3full) << 25;
++   v |= ((uint64_t)f->ctrl & 0xfull) << 31;
++   return (uint64_t)v;
++}
+ 
+ #define BIFROST_FMTC_CONSTANTS 0b0011
+ #define BIFROST_FMTC_FINAL     0b0111
+@@ -205,7 +248,19 @@ struct bifrost_fmt_constant {
+    unsigned tag   : 4;
+    uint64_t imm_1 : 60;
+    uint64_t imm_2 : 60;
+-} __attribute__((packed));
++} PACKED;
++
++/* Packs struct bifrost_fmt_constant (128 bits: pos 4, tag 4, imm_1 60,
++ * imm_2 60) in GCC's packed bitfield layout; imm_1 straddles bit 64. */
++static inline void
++bifrost_fmt_constant_pack(const struct bifrost_fmt_constant *f, uint64_t out[2])
++{
++   uint64_t imm_1 = f->imm_1 & ((1ull << 60) - 1);
++   uint64_t imm_2 = f->imm_2 & ((1ull << 60) - 1);
++
++   out[0] = (f->pos & 0xfull) | ((f->tag & 0xfull) << 4) | (imm_1 << 8);
++   out[1] = (imm_1 >> 56) | (imm_2 << 4);
++}
+ 
+ /* Clause formats, encoded in a table */
+ 
+@@ -494,7 +549,7 @@ struct bifrost_texture_operation {
+          unsigned sampler_index_or_mode : 4;
+          unsigned index                 : 7;
+          bool immediate_indices         : 1;
+-         enum bifrost_tex_op op         : 3;
++         unsigned op         : 3; /* enum bifrost_tex_op */
+ 
+          /* If set for TEX/FETCH, loads texel offsets and multisample index from
+           * a staging register containing offset_x:offset_y:offset_z:ms_index
+@@ -521,7 +576,7 @@ struct bifrost_texture_operation {
+          unsigned zero : 1;
+ 
+          /* Register format for the result */
+-         enum bifrost_texture_format_full format : 4;
++         unsigned format : 4; /* enum bifrost_texture_format_full */
+ 
+          /* Write mask for the result */
+          unsigned mask : 4;
+@@ -529,7 +584,29 @@ struct bifrost_texture_operation {
+ 
+       uint32_t packed;
+    };
+-} __attribute__((packed));
++} PACKED;
++
++/* Packs struct bifrost_texture_operation in GCC's packed, LSB-first bitfield layout, which is the
++ * hardware encoding. MSVC lays mixed-type bitfields out differently, so the
++ * encoding must not depend on the struct's in-memory layout. */
++static inline uint32_t
++bifrost_texture_operation_pack(const struct bifrost_texture_operation *f)
++{
++   uint64_t v = 0;
++   v |= ((uint64_t)f->sampler_index_or_mode & 0xfull) << 0;
++   v |= ((uint64_t)f->index & 0x7full) << 4;
++   v |= ((uint64_t)f->immediate_indices & 0x1ull) << 11;
++   v |= ((uint64_t)f->op & 0x7ull) << 12;
++   v |= ((uint64_t)f->offset_or_bias_disable & 0x1ull) << 15;
++   v |= ((uint64_t)f->shadow_or_clamp_disable & 0x1ull) << 16;
++   v |= ((uint64_t)f->array & 0x1ull) << 17;
++   v |= ((uint64_t)f->dimension & 0x3ull) << 18;
++   v |= ((uint64_t)f->lod_or_fetch & 0x7ull) << 20;
++   v |= ((uint64_t)f->zero & 0x1ull) << 23;
++   v |= ((uint64_t)f->format & 0xfull) << 24;
++   v |= ((uint64_t)f->mask & 0xfull) << 28;
++   return (uint32_t)v;
++}
+ 
+ struct bifrost_dual_texture_operation {
+    unsigned primary_sampler_index   : 2;
+@@ -546,20 +623,39 @@ struct bifrost_dual_texture_operation {
+    unsigned secondary_register : 6;
+ 
+    /* Format/mask for each texture */
+-   enum bifrost_texture_format secondary_format : 3;
++   unsigned secondary_format : 3; /* enum bifrost_texture_format */
+    unsigned secondary_mask                      : 4;
+ 
+-   enum bifrost_texture_format primary_format : 3;
++   unsigned primary_format : 3; /* enum bifrost_texture_format */
+    unsigned primary_mask                      : 4;
+-} __attribute__((packed));
++} PACKED;
+ 
++/* Packs struct bifrost_dual_texture_operation in GCC's packed, LSB-first bitfield layout, which is the
++ * hardware encoding. MSVC lays mixed-type bitfields out differently, so the
++ * encoding must not depend on the struct's in-memory layout. */
+ static inline uint32_t
+-bi_dual_tex_as_u32(struct bifrost_dual_texture_operation desc)
++bifrost_dual_texture_operation_pack(const struct bifrost_dual_texture_operation *f)
+ {
+-   uint32_t desc_u;
+-   memcpy(&desc_u, &desc, sizeof(desc));
++   uint64_t v = 0;
++   v |= ((uint64_t)f->primary_sampler_index & 0x3ull) << 0;
++   v |= ((uint64_t)f->mode & 0x3ull) << 2;
++   v |= ((uint64_t)f->primary_texture_index & 0x3ull) << 4;
++   v |= ((uint64_t)f->secondary_sampler_index & 0x3ull) << 6;
++   v |= ((uint64_t)f->secondary_texture_index & 0x3ull) << 8;
++   v |= ((uint64_t)f->reserved & 0x1ull) << 10;
++   v |= ((uint64_t)f->index_mode_zero & 0x1ull) << 11;
++   v |= ((uint64_t)f->secondary_register & 0x3full) << 12;
++   v |= ((uint64_t)f->secondary_format & 0x7ull) << 18;
++   v |= ((uint64_t)f->secondary_mask & 0xfull) << 21;
++   v |= ((uint64_t)f->primary_format & 0x7ull) << 25;
++   v |= ((uint64_t)f->primary_mask & 0xfull) << 28;
++   return (uint32_t)v;
++}
+ 
+-   return desc_u;
++static inline uint32_t
++bi_dual_tex_as_u32(struct bifrost_dual_texture_operation desc)
++{
++   return bifrost_dual_texture_operation_pack(&desc);
+ }
+ 
+ #define BIFROST_MEGA_SAMPLE   128
+@@ -571,7 +667,7 @@ struct bifrost_pixel_indices {
+    unsigned rt     : 8;
+    unsigned x      : 8;
+    unsigned y      : 8;
+-} __attribute__((packed));
++} PACKED;
+ 
+ enum bi_constmod {
+    BI_CONSTMOD_NONE,
+diff --git a/src/panfrost/compiler/bifrost/bifrost/bi_pack.c b/src/panfrost/compiler/bifrost/bifrost/bi_pack.c
+index 905612847ddece9f0725d6ce8060234b78b99e32..dc8eff88403b727a8d024062a2ac43ceea3ab1e4 100644
+--- a/src/panfrost/compiler/bifrost/bifrost/bi_pack.c
++++ b/src/panfrost/compiler/bifrost/bifrost/bi_pack.c
+@@ -42,9 +42,7 @@ bi_pack_header(bi_clause *clause, bi_clause *next_1, bi_clause *next_2)
+       .flush_to_zero = clause->ftz ? BIFROST_FTZ_ALWAYS : BIFROST_FTZ_DISABLE,
+    };
+ 
+-   uint64_t u = 0;
+-   memcpy(&u, &header, sizeof(header));
+-   return u;
++   return bifrost_header_pack(&header);
+ }
+ 
+ /* Assigns a slot for reading, before anything is written */
+@@ -251,7 +249,7 @@ bi_pack_registers(bi_registers regs)
+    s.reg3 = regs.slot[3];
+    s.fau_idx = regs.fau_idx;
+ 
+-   memcpy(&packed, &s, sizeof(s));
++   packed = bifrost_regs_pack(&s);
+    return packed;
+ }
+ 
+@@ -413,7 +411,10 @@ bi_pack_constants(unsigned tuple_count, uint64_t *constants, unsigned word_idx,
+       .imm_2 = constants[index + 1] >> 4,
+    };
+ 
+-   util_dynarray_append(emission, quad);
++   uint64_t words[2];
++   bifrost_fmt_constant_pack(&quad, words);
++   util_dynarray_append(emission, words[0]);
++   util_dynarray_append(emission, words[1]);
+ }
+ 
+ uint8_t
+diff --git a/src/panfrost/compiler/bifrost/bifrost_compile.c b/src/panfrost/compiler/bifrost/bifrost_compile.c
+index 54d2b46f916c6f8afb488d990aebb11e95391685..558dafea95ce232ab6651f3052840a48050e1595 100644
+--- a/src/panfrost/compiler/bifrost/bifrost_compile.c
++++ b/src/panfrost/compiler/bifrost/bifrost_compile.c
+@@ -112,10 +112,18 @@ bi_emit_jump(bi_builder *b, nir_jump_instr *instr)
+ static uint64_t
+ bi_index_to_key(bi_index idx)
+ {
+-   static_assert(sizeof(idx) <= sizeof(uint64_t), "too much padding");
+-
+-   uint64_t key = 0;
+-   memcpy(&key, &idx, sizeof(idx));
++   /* Built field by field rather than by copying the struct: under the MSVC
++    * ABI each bool bitfield run takes its own storage unit, bi_index grows
++    * past 64 bits and a copy of its first 8 bytes would drop fields. */
++   uint64_t key = idx.value;
++   key |= (uint64_t)idx.abs << 32;
++   key |= (uint64_t)idx.neg << 33;
++   key |= (uint64_t)idx.discard << 34;
++   key |= (uint64_t)(idx.swizzle & 0x1f) << 35;
++   key |= (uint64_t)(idx.offset & 0x7) << 40;
++   key |= (uint64_t)(idx.type & 0x7) << 43;
++   key |= (uint64_t)idx.kill_ssa << 46;
++   key |= (uint64_t)idx.memory << 47;
+    return key;
+ }
+ 
+diff --git a/src/panfrost/compiler/bifrost/bifrost_nir.c b/src/panfrost/compiler/bifrost/bifrost_nir.c
+index c4e6f502b2941d659832df7be6b56ab5bb88a39e..92ce0ee5305adf3918cbbfb82bcbb590af300515 100644
+--- a/src/panfrost/compiler/bifrost/bifrost_nir.c
++++ b/src/panfrost/compiler/bifrost/bifrost_nir.c
+@@ -1401,6 +1401,9 @@ bifrost_dump_shader(nir_shader *nir, struct util_dynarray *binary,
+    _mesa_blake3_format(blake3_str, nir->info.source_blake3);
+    id = &blake3_str[0];
+ 
++#ifndef PATH_MAX
++#define PATH_MAX 260
++#endif
+    char path[PATH_MAX + 1] = {0};
+    snprintf(path, sizeof(path), "%s/%s.%s%s.bin", dump_dir, id,
+             _mesa_shader_stage_to_file_ext(nir->info.stage),
+diff --git a/src/panfrost/compiler/bifrost/compiler.h b/src/panfrost/compiler/bifrost/compiler.h
+index 0c82eceb5dd436e99b94cb3009012c80a1c8cb31..35b6e969d8c460eccc189b44d607cb1c8f70405b 100644
+--- a/src/panfrost/compiler/bifrost/compiler.h
++++ b/src/panfrost/compiler/bifrost/compiler.h
+@@ -290,6 +290,9 @@ enum bi_index_type {
+    BI_INDEX_FAU = 5
+ };
+ 
++/* Enum-typed bitfields are declared unsigned throughout Panfrost: under the
++ * MSVC ABI an enum bitfield is signed, so e.g. a 3-bit enum bi_size field read
++ * back BI_SIZE_64 as a negative number. */
+ typedef struct {
+    uint32_t value;
+ 
+@@ -306,9 +309,9 @@ typedef struct {
+    /* For a source, the swizzle. For a destination, acts a bit like a
+     * write mask. Identity for the full 32-bit, H00 for only caring about
+     * the lower half, other values unused. */
+-   enum bi_swizzle swizzle : 5;
++   unsigned swizzle : 5; /* enum bi_swizzle */
+    uint32_t offset         : 3;
+-   enum bi_index_type type : 3;
++   unsigned type : 3; /* enum bi_index_type */
+ 
+    /* Last use of an SSA value; similar to discard, but applies to the
+     * SSA analysis and does not have any HW restrictions (discard gets
+diff --git a/src/panfrost/compiler/bifrost/valhall/valhall.h b/src/panfrost/compiler/bifrost/valhall/valhall.h
+index 522832c1dc9123b9c6685a9f8d4627fbe2a563c5..48aa69ee586782de42b80a9777cf46bfb5c2b74c 100644
+--- a/src/panfrost/compiler/bifrost/valhall/valhall.h
++++ b/src/panfrost/compiler/bifrost/valhall/valhall.h
+@@ -62,14 +62,14 @@ struct va_src_info {
+    bool halfswizzle  : 1;
+    bool widen        : 1;
+    bool combine      : 1;
+-   enum va_size size : 2;
+-} __attribute__((packed));
++   unsigned size : 2; /* enum va_size */
++} PACKED;
+ 
+ struct va_opcode_info {
+    uint64_t exact;
+    struct va_src_info srcs[4];
+    uint8_t type_size         : 8;
+-   enum va_unit unit         : 3;
++   unsigned unit         : 3; /* enum va_unit */
+    unsigned nr_srcs          : 3;
+    unsigned nr_staging_srcs  : 2;
+    unsigned nr_staging_dests : 2;
+diff --git a/src/panfrost/compiler/midgard/midgard.h b/src/panfrost/compiler/midgard/midgard.h
+index 79ce024a250a5b7a7dd918bf1a71c7bc089b8202..9ea7d22be554c257a1f104d4bf1076121546a3f7 100644
+--- a/src/panfrost/compiler/midgard/midgard.h
++++ b/src/panfrost/compiler/midgard/midgard.h
+@@ -375,7 +375,7 @@ enum midgard_call_mode {
+ typedef struct __attribute__((__packed__)) {
+    midgard_jmp_writeout_op op       : 3; /* == branch_uncond */
+    unsigned dest_tag                : 4; /* tag of branch destination */
+-   enum midgard_call_mode call_mode : 2;
++   unsigned call_mode : 2; /* enum midgard_call_mode */
+    int offset                       : 7;
+ } midgard_branch_uncond;
+ 
+@@ -389,7 +389,7 @@ typedef struct __attribute__((__packed__)) {
+ typedef struct __attribute__((__packed__)) {
+    midgard_jmp_writeout_op op       : 3; /* == branch_cond */
+    unsigned dest_tag                : 4; /* tag of branch destination */
+-   enum midgard_call_mode call_mode : 2;
++   unsigned call_mode : 2; /* enum midgard_call_mode */
+    signed offset                    : 23;
+ 
+    /* Extended branches permit inputting up to 4 conditions loaded into
+@@ -821,9 +821,9 @@ typedef struct __attribute__((__packed__)) {
+    unsigned type      : 4;
+    unsigned next_type : 4;
+ 
+-   enum mali_texture_op op             : 4;
++   unsigned op             : 4; /* enum mali_texture_op */
+    unsigned mode                       : 4;
+-   enum midgard_partial_execution exec : 2;
++   unsigned exec : 2; /* enum midgard_partial_execution */
+ 
+    unsigned format : 2;
+ 
+@@ -855,7 +855,7 @@ typedef struct __attribute__((__packed__)) {
+ 
+    unsigned out_full : 1;
+ 
+-   enum mali_sampler_type sampler_type : 2;
++   unsigned sampler_type : 2; /* enum mali_sampler_type */
+ 
+    unsigned out_reg_select : 1;
+    unsigned out_upper      : 1;
+diff --git a/src/panfrost/compiler/pan_compiler.h b/src/panfrost/compiler/pan_compiler.h
+index c3b266d38b6f86ddd46af1dbcefb8ef72695cfca..e14f427f1399bbb159689f4718d1f098f5fc1aef 100644
+--- a/src/panfrost/compiler/pan_compiler.h
++++ b/src/panfrost/compiler/pan_compiler.h
+@@ -248,14 +248,14 @@ enum pan_varying_section {
+ 
+ struct pan_varying_slot {
+    /* GLSL/SPIR-V location of the varying slot */
+-   gl_varying_slot location : 7;
++   unsigned location : 7; /* gl_varying_slot; unsigned for the MSVC ABI */
+ 
+    /* Format of the varying slot in memory
+     * (really nir_alu_type, but the compiler screams at you if you don't lie) */
+    unsigned alu_type : 8;
+    unsigned ncomps : 3;
+ 
+-   enum pan_varying_section section : 2;
++   unsigned section : 2; /* enum pan_varying_section */
+ 
+    /* Offset of the varying slot in the specified section of the varying
+     * buffer.  For special VS outputs (see PAN_ATTRIB_VARYING_BITS), this is
+@@ -301,7 +301,11 @@ enum ENUM_PACKED pan_varying_knowledge {
+  * ignored by finding functions.
+  */
+ PRAGMA_DIAGNOSTIC_PUSH
++/* Under the MSVC ABI ENUM_PACKED is empty, the enum below is 4 bytes and the
++ * struct gains padding; that is harmless there, so only enforce it elsewhere. */
++#ifndef _MSC_VER
+ PRAGMA_DIAGNOSTIC_ERROR(-Wpadded)
++#endif
+ struct pan_varying_layout {
+    uint8_t count;
+    enum pan_varying_knowledge known;
+diff --git a/src/panfrost/compiler/pan_nir.h b/src/panfrost/compiler/pan_nir.h
+index 934a155317ee5186e5666059491bf9809fe8fc49..46e8defd832da2daf1313a3be4d2bf91e10f90ce 100644
+--- a/src/panfrost/compiler/pan_nir.h
++++ b/src/panfrost/compiler/pan_nir.h
+@@ -263,18 +263,22 @@ bool pan_nir_lower_texel_buffer_fetch_index(nir_shader *shader,
+                                             unsigned attrib_offset);
+ bool pan_nir_lower_divergent_scratch(nir_shader *shader, unsigned arch);
+ 
+-#define PAN_AS_U32(x) ({\
+-   static_assert(sizeof(x) == 4, "x must be 4 bytes"); \
+-   uint32_t _u; \
+-   memcpy(&_u, &(x), 4); \
+-   _u; \
+-})
++/* Not a statement expression: MSVC has none. */
++static inline uint32_t
++pan_as_u32(const void *p, size_t size)
++{
++   uint32_t u;
++   assert(size == 4);
++   memcpy(&u, p, 4);
++   return u;
++}
++#define PAN_AS_U32(x) pan_as_u32(&(x), sizeof(x))
+ 
+ PRAGMA_DIAGNOSTIC_PUSH
+ PRAGMA_DIAGNOSTIC_ERROR(-Wpadded)
+ struct pan_bi_tex_flags {
+-   bool skip : 1;
+-   bool explicit_lod : 1;
++   unsigned skip : 1;
++   unsigned explicit_lod : 1;
+    unsigned _pad : 14;
+    unsigned sampler_idx : 8;
+    unsigned texture_idx : 8;
+@@ -301,23 +305,23 @@ enum pan_bi_sample_loc {
+ PRAGMA_DIAGNOSTIC_PUSH
+ PRAGMA_DIAGNOSTIC_ERROR(-Wpadded)
+ struct pan_va_tex_flags {
+-   bool wide_indices : 1;
+-   bool array_enable : 1;
+-   bool texel_offset : 1;
+-   bool compare_enable : 1;
++   unsigned wide_indices : 1;
++   unsigned array_enable : 1;
++   unsigned texel_offset : 1;
++   unsigned compare_enable : 1;
+    unsigned lod_mode : 3;
+-   bool derivative_enable : 1;
+-   bool force_delta_enable : 1;
+-   bool lod_bias_disable : 1;
+-   bool lod_clamp_disable : 1;
++   unsigned derivative_enable : 1;
++   unsigned force_delta_enable : 1;
++   unsigned lod_bias_disable : 1;
++   unsigned lod_clamp_disable : 1;
+    /* For 1D, 2D and 3D textures, this makes the hardware read an extra q
+     * coordinate and divide the other coordinates by it. For cube maps, it
+     * instead makes the hardware build the cube map descriptor internally
+     * from the raw direction vector.
+     */
+-   bool projection_enable : 1;
+-   enum pan_bi_sample_loc var_sample_loc : 2;
+-   bool var_buf_src_f16 : 1;
++   unsigned projection_enable : 1;
++   unsigned var_sample_loc : 2; /* enum pan_bi_sample_loc */
++   unsigned var_buf_src_f16 : 1;
+    unsigned _pad : 17;
+ };
+ PRAGMA_DIAGNOSTIC_POP
+diff --git a/src/panfrost/compiler/pan_nir_lower_tex.c b/src/panfrost/compiler/pan_nir_lower_tex.c
+index 4b9700c112ed6fd491ffedcdf93bce3da9659254..b3b59f37edc93aec7b5cd23be41882ac4a8f9ef2 100644
+--- a/src/panfrost/compiler/pan_nir_lower_tex.c
++++ b/src/panfrost/compiler/pan_nir_lower_tex.c
+@@ -410,18 +410,18 @@ build_bi_texc(nir_builder *b, nir_alu_type dest_type,
+ 
+    if (sr_count == 0) {
+       return nir_texc0_pan(b, nir_alu_type_get_type_size(dest_type),
+-                           coord_x, coord_y, nir_imm_int(b, desc.packed),
++                           coord_x, coord_y, nir_imm_int(b, bifrost_texture_operation_pack(&desc)),
+                            .dest_type = dest_type,
+                            .flags = PAN_AS_U32(flags));
+    } else if (sr_count <= 4) {
+       return nir_texc1_pan(b, nir_alu_type_get_type_size(dest_type),
+-                           coord_x, coord_y, nir_imm_int(b, desc.packed),
++                           coord_x, coord_y, nir_imm_int(b, bifrost_texture_operation_pack(&desc)),
+                            nir_vec(b, sr, sr_count),
+                            .dest_type = dest_type,
+                            .flags = PAN_AS_U32(flags));
+    } else {
+       return nir_texc2_pan(b, nir_alu_type_get_type_size(dest_type),
+-                           coord_x, coord_y, nir_imm_int(b, desc.packed),
++                           coord_x, coord_y, nir_imm_int(b, bifrost_texture_operation_pack(&desc)),
+                            nir_vec(b, sr, 4),
+                            nir_vec(b, sr + 4, sr_count - 4),
+                            .dest_type = dest_type,
+diff --git a/src/panfrost/genxml/decode.h b/src/panfrost/genxml/decode.h
+index 412b2aabb774074efb775408b7d588ad7b5891c6..b353c723701802ee79a0e79e5578202ac2ee5770 100644
+--- a/src/panfrost/genxml/decode.h
++++ b/src/panfrost/genxml/decode.h
+@@ -69,7 +69,7 @@ __pandecode_fetch_gpu_mem(struct pandecode_context *ctx, uint64_t gpu_va,
+ 
+    assert(size + (gpu_va - mem->gpu_va) <= mem->length);
+ 
+-   return mem->addr + gpu_va - mem->gpu_va;
++   return (uint8_t *)mem->addr + (gpu_va - mem->gpu_va);
+ }
+ 
+ #define pandecode_fetch_gpu_mem(ctx, gpu_va, size)                             \
+diff --git a/src/panfrost/lib/kmod/kbase_kmod_none.c b/src/panfrost/lib/kmod/kbase_kmod_none.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..274a015fcf98cc7e1698bf493a5f8602f2ee0750
+--- /dev/null
++++ b/src/panfrost/lib/kmod/kbase_kmod_none.c
+@@ -0,0 +1,169 @@
++/*
++ * Copyright 2026 wddm-mali
++ * SPDX-License-Identifier: MIT
++ *
++ * Windows has no Arm kbase: what the rest of Panfrost and PanVK calls of
++ * kbase_kmod.c, as functions that are never reached because no device is one
++ * (pan_kmod_dev_is_kbase() is false and pan_kmod_dev_create() never asks
++ * kbase_kmod_ops for a device).
++ */
++
++#include <stddef.h>
++
++#include "kbase_kmod.h"
++#include "pan_kmod_backend.h"
++
++extern const struct pan_kmod_ops kbase_kmod_ops;
++const struct pan_kmod_ops kbase_kmod_ops = {0};
++
++bool
++pan_kmod_dev_is_kbase(const struct pan_kmod_dev *dev)
++{
++   return false;
++}
++
++struct util_sync_provider *
++pan_kmod_kbase_sync_provider(void)
++{
++   return NULL;
++}
++
++uint64_t
++pan_kmod_kbase_submit_async(struct pan_kmod_dev *dev,
++                                     const struct pan_kmod_kbase_atom *atoms, unsigned nr_atoms,
++                                     int *fence_fd, pan_kmod_kbase_done_cb done, void *data)
++{
++   return 0;
++}
++
++void
++pan_kmod_kbase_wait_seq(struct pan_kmod_dev *dev, uint64_t seq)
++{
++}
++
++bool
++pan_kmod_kbase_wait_seq_timeout(struct pan_kmod_dev *dev, uint64_t seq,
++                                     int64_t abs_timeout_ns)
++{
++   return false;
++}
++
++bool
++pan_kmod_kbase_submit(struct pan_kmod_dev *dev,
++                           const struct pan_kmod_kbase_atom *atoms, unsigned nr_atoms)
++{
++   return false;
++}
++
++void
++pan_kmod_kbase_sync_submitted(const uint32_t *handles, unsigned count)
++{
++}
++
++void
++pan_kmod_kbase_sync_attach_fd(const uint32_t *handles, unsigned count, int fd)
++{
++}
++
++int
++pan_kmod_kbase_sync_merged_fd(const uint32_t *handles, unsigned count)
++{
++   return -1;
++}
++
++void
++pan_kmod_kbase_sync_attach_csf(const uint32_t *handles, unsigned count, const void *group,
++                                    uint64_t seq)
++{
++}
++
++bool
++pan_kmod_kbase_sync_csf_wait_seq(const uint32_t *handles, unsigned count, const void *group,
++                                      uint64_t *seq)
++{
++   return false;
++}
++
++uint64_t
++pan_kmod_kbase_bo_map_repeated(struct pan_kmod_bo *bo, unsigned count, uint64_t align)
++{
++   return 0;
++}
++
++void
++pan_kmod_kbase_unmap_repeated(struct pan_kmod_bo *bo, uint64_t va, unsigned count)
++{
++}
++
++bool
++pan_kmod_kbase_is_csf(const struct pan_kmod_dev *dev)
++{
++   return false;
++}
++
++const struct drm_panthor_csif_info *
++pan_kmod_kbase_csif_props(const struct pan_kmod_dev *dev)
++{
++   return NULL;
++}
++
++bool
++pan_kmod_kbase_frag_slot_writes(const struct pan_kmod_dev *dev)
++{
++   return false;
++}
++
++struct pan_kmod_kbase_csf_group *
++pan_kmod_kbase_csf_group_create(struct pan_kmod_dev *dev, unsigned nr_queues,
++                                uint64_t compute_mask, uint64_t fragment_mask,
++                                uint8_t max_compute, uint8_t max_fragment, uint8_t priority)
++{
++   return NULL;
++}
++
++void
++pan_kmod_kbase_csf_group_destroy(struct pan_kmod_kbase_csf_group *group)
++{
++}
++
++bool
++pan_kmod_kbase_csf_tiler_heap_create(struct pan_kmod_dev *dev, uint32_t chunk_size,
++                                          uint32_t initial_chunks, uint32_t max_chunks,
++                                          uint16_t target_in_flight, uint64_t *heap_ctx_va,
++                                          uint64_t *first_chunk_va)
++{
++   return false;
++}
++
++void
++pan_kmod_kbase_csf_tiler_heap_destroy(struct pan_kmod_dev *dev, uint64_t heap_ctx_va)
++{
++}
++
++uint64_t
++pan_kmod_kbase_csf_submit(struct pan_kmod_kbase_csf_group *group,
++                                   const struct pan_kmod_kbase_cs_call *calls, unsigned nr_calls,
++                                   uint32_t signal_queue_mask, uint64_t wait_seq,
++                                   pan_kmod_kbase_done_cb done, void *data)
++{
++   return 0;
++}
++
++bool
++pan_kmod_kbase_csf_wait(struct pan_kmod_kbase_csf_group *group, uint64_t seq,
++                             int64_t abs_timeout_ns)
++{
++   return false;
++}
++
++int
++pan_kmod_kbase_csf_fence_fd(struct pan_kmod_kbase_csf_group *group, uint64_t seq)
++{
++   return -1;
++}
++
++bool
++pan_kmod_kbase_csf_group_faulted(const struct pan_kmod_kbase_csf_group *group)
++{
++   return false;
++}
+diff --git a/src/panfrost/lib/kmod/meson.build b/src/panfrost/lib/kmod/meson.build
+index e5dd67fc0cdca84d210ab6734023bcb4e1708706..4b663bf379e05d9588b1aa42173c60c4bcbbec18 100644
+--- a/src/panfrost/lib/kmod/meson.build
++++ b/src/panfrost/lib/kmod/meson.build
+@@ -19,6 +19,14 @@ endif
+ 
+ libpankmod_lib_files = files(libpankmod_lib_code)
+ 
++# Windows: libdrm and mmap come from the wddm-mali shim, which talks to its
++# Mali kernel driver. There is no Arm kbase: stubs stand in for its backend.
++if host_machine.system() == 'windows'
++  libpankmod_lib_files = files('pan_kmod.c', 'panfrost_kmod.c',
++                               'panthor_kmod.c', 'kbase_kmod_none.c',
++                               '../../../../include/win32-compat/malikm_drm.c')
++endif
++
+ libpankmod_lib = static_library(
+   'pankmod_lib',
+   [libpankmod_lib_files],
+diff --git a/src/panfrost/lib/kmod/pan_kmod.c b/src/panfrost/lib/kmod/pan_kmod.c
+index 1bf2068ffcb4a37f395d8ed0cd5a60f2a7ac56bd..e304d9652347776a1ab377ddcac76f536734b60f 100644
+--- a/src/panfrost/lib/kmod/pan_kmod.c
++++ b/src/panfrost/lib/kmod/pan_kmod.c
+@@ -78,6 +78,9 @@ static const struct pan_kmod_allocator default_allocator = {
+ static bool
+ pan_kmod_fd_is_kbase(int fd)
+ {
++#ifdef _WIN32
++   return false;
++#else
+    char link[64], target[64];
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+    const ssize_t n = readlink(link, target, sizeof(target) - 1);
+@@ -85,6 +88,7 @@ pan_kmod_fd_is_kbase(int fd)
+       return false;
+    target[n] = 0;
+    return !strncmp(target, "/dev/mali", 9);
++#endif
+ }
+ 
+ struct pan_kmod_dev *
+diff --git a/src/panfrost/lib/kmod/panfrost_kmod.c b/src/panfrost/lib/kmod/panfrost_kmod.c
+index 9b7010db481c077795395e7a13c7fc2fc8002782..3a8bb04bc9411d310ad459a245c573340162baa7 100644
+--- a/src/panfrost/lib/kmod/panfrost_kmod.c
++++ b/src/panfrost/lib/kmod/panfrost_kmod.c
+@@ -18,6 +18,15 @@
+ #include "util/timespec.h"
+ #include "util/u_sync_provider.h"
+ 
++#ifdef _WIN32
++/* Built without HAVE_LIBDRM, where util_sync_provider_drm() is an inline that
++ * returns NULL: panvk_win32_sync.c has the one over the libdrm shim. */
++struct util_sync_provider *panvk_win32_sync_provider(int drm_fd);
++#define PANFROST_SYNC_PROVIDER(fd) panvk_win32_sync_provider(fd)
++#else
++#define PANFROST_SYNC_PROVIDER(fd) util_sync_provider_drm(fd)
++#endif
++
+ #include "drm-uapi/panfrost_drm.h"
+ 
+ #include "pan_kmod_backend.h"
+@@ -381,7 +390,7 @@ panfrost_kmod_dev_create(int fd, uint32_t flags,
+ 
+    int ret = pan_kmod_dev_init(&panfrost_dev->base, fd, flags, &drv_info,
+                                allocator, &panfrost_kmod_ops,
+-                               util_sync_provider_drm(fd));
++                               PANFROST_SYNC_PROVIDER(fd));
+    if (ret)
+       goto kmod_init_fail;
+ 
+@@ -1447,7 +1456,7 @@ panfrost_virtio_gpu_dev_create(int fd, uint32_t flags,
+ 
+    int ret = vdrm_kmod_dev_init(fd, flags, pan_vdrm_dev, allocator,
+                                 &panfrost_virtio_gpu_ops,
+-                                util_sync_provider_drm(fd));
++                                PANFROST_SYNC_PROVIDER(fd));
+ 
+    if (ret)
+       goto kmod_init_fail;
+diff --git a/src/panfrost/lib/pan_blend.h b/src/panfrost/lib/pan_blend.h
+index 0a84d4afe802cfeb1884b6c5e6270fd17bff3cf1..49ed35de6d4ae9396203f41e365b1d6460fd877f 100644
+--- a/src/panfrost/lib/pan_blend.h
++++ b/src/panfrost/lib/pan_blend.h
+@@ -18,12 +18,12 @@ struct MALI_BLEND_EQUATION;
+ struct pan_blend_equation {
+    unsigned blend_enable                  : 1;
+    unsigned is_float                      : 1;
+-   enum pipe_blend_func rgb_func          : 3;
+-   enum pipe_blendfactor rgb_src_factor   : 5;
+-   enum pipe_blendfactor rgb_dst_factor   : 5;
+-   enum pipe_blend_func alpha_func        : 3;
+-   enum pipe_blendfactor alpha_src_factor : 5;
+-   enum pipe_blendfactor alpha_dst_factor : 5;
++   unsigned rgb_func          : 3; /* enum pipe_blend_func */
++   unsigned rgb_src_factor   : 5; /* enum pipe_blendfactor */
++   unsigned rgb_dst_factor   : 5; /* enum pipe_blendfactor */
++   unsigned alpha_func        : 3; /* enum pipe_blend_func */
++   unsigned alpha_src_factor : 5; /* enum pipe_blendfactor */
++   unsigned alpha_dst_factor : 5; /* enum pipe_blendfactor */
+    unsigned color_mask                    : 4;
+ };
+ 
+diff --git a/src/panfrost/lib/pan_samples.c b/src/panfrost/lib/pan_samples.c
+index 8c6b65ae456c1465a80bb1d6a7ce1279a850dda3..e1a86880dc8a9037ef37b1f8f34722220a3be04f 100644
+--- a/src/panfrost/lib/pan_samples.c
++++ b/src/panfrost/lib/pan_samples.c
+@@ -6,6 +6,7 @@
+ #include <stdint.h>
+ 
+ #include "pan_samples.h"
++#include "util/macros.h"
+ 
+ /* Sample positions are specified partially in hardware, partially in software
+  * on Mali. On Midgard, sample positions are completely fixed but need to be
+@@ -24,13 +25,13 @@
+ 
+ struct mali_sample_position {
+    uint16_t x, y;
+-} __attribute__((packed));
++} PACKED;
+ 
+ struct mali_sample_positions {
+    struct mali_sample_position positions[32];
+    struct mali_sample_position origin;
+    struct mali_sample_position padding[64 - (32 + 1)];
+-} __attribute__((packed));
++} PACKED;
+ 
+ /* SAMPLE16 constructs a single sample in terms of 1/16's of the grid, centered
+  * at the origin. SAMPLE4/8 swap the units for legibility. */
+diff --git a/src/panfrost/lib/pan_trace.c b/src/panfrost/lib/pan_trace.c
+index bbaef51708e458fa84a8b58dd42161dc31d8bd58..ba4449aea6917175d453c5ccfc6d1bcda6883904 100644
+--- a/src/panfrost/lib/pan_trace.c
++++ b/src/panfrost/lib/pan_trace.c
+@@ -5,6 +5,9 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#ifdef _WIN32
++#define strncasecmp _strnicmp
++#endif
+ #include "pan_trace.h"
+ 
+ #include "util/os_misc.h"
+diff --git a/src/panfrost/perf/pan_perf.h b/src/panfrost/perf/pan_perf.h
+index 854b8493b7d226eb564e47ae319aabf7898dc129..7666ef567d3b274852aee86368f39c7919e855ca 100644
+--- a/src/panfrost/perf/pan_perf.h
++++ b/src/panfrost/perf/pan_perf.h
+@@ -45,6 +45,13 @@ int pan_perf_disable(struct pan_perf *perf);
+ 
+ int pan_perf_dump(struct pan_perf *perf);
+ 
++#ifdef _WIN32
++typedef int clockid_t;
++#ifndef CLOCK_MONOTONIC_RAW
++#define CLOCK_MONOTONIC_RAW 4
++#endif
++#endif
++
+ static inline clockid_t
+ pan_perf_gpu_clock_id(const struct pan_perf *perf)
+ {
+diff --git a/src/poly/geometry.h b/src/poly/geometry.h
+index 2d4e596cb9a6b55f43a4bfd54998810566ee630f..f732e6541376c662e999e88340783d1f64380f14 100644
+--- a/src/poly/geometry.h
++++ b/src/poly/geometry.h
+@@ -16,6 +16,11 @@
+ 
+ #pragma once
+ 
++/* glibc has "uint"; the Windows C runtimes do not. */
++#if !defined(__OPENCL_VERSION__) && defined(_WIN32)
++typedef unsigned uint;
++#endif
++
+ #define POLY_MAX_SO_BUFFERS     4
+ #define POLY_MAX_VERTEX_STREAMS 4
+ 
+diff --git a/src/util/log.c b/src/util/log.c
+index b594a8f8c30b7c70e3f53ed644a71179e6ae9025..b0b2adca1e0c79f5503553f448713445621912f3 100644
+--- a/src/util/log.c
++++ b/src/util/log.c
+@@ -413,6 +413,11 @@ logger_windbg(enum mesa_log_level level,
+          level, tag, format, va);
+ 
+    OutputDebugStringA(msg);
++   {
++      /* wddm-mali-g52: also to the file log; see mali_wassert.c. */
++      extern void mali_log_line(const char *msg);
++      mali_log_line(msg);
++   }
+ 
+    if (msg != local_msg)
+       free(msg);
+diff --git a/src/util/mali_count.c b/src/util/mali_count.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..7d38a4a1dc205a3fd867e6670b0de33901ebb7c5
+--- /dev/null
++++ b/src/util/mali_count.c
+@@ -0,0 +1,68 @@
++/*
++ * Counters of the Windows Mali UMD; see mali_count.h.
++ */
++#include "mali_count.h"
++
++#ifdef _WIN32
++#include <windows.h>
++
++static struct {
++   volatile LONG64 calls, bytes, ticks;
++} counts[MALI_COUNT_KINDS];
++
++static volatile LONG flags = -1;
++
++uint64_t
++mali_count_now(void)
++{
++   LARGE_INTEGER t;
++   QueryPerformanceCounter(&t);
++   return (uint64_t)t.QuadPart;
++}
++
++void
++mali_count_add(unsigned kind, uint64_t bytes, uint64_t t0)
++{
++   if (kind >= MALI_COUNT_KINDS)
++      return;
++   InterlockedIncrement64(&counts[kind].calls);
++   if (bytes)
++      InterlockedAdd64(&counts[kind].bytes, (LONG64)bytes);
++   if (t0)
++      InterlockedAdd64(&counts[kind].ticks, (LONG64)(mali_count_now() - t0));
++}
++
++void
++mali_count_take(struct mali_count out[MALI_COUNT_KINDS])
++{
++   for (unsigned k = 0; k < MALI_COUNT_KINDS; k++) {
++      out[k].calls = (uint64_t)InterlockedExchange64(&counts[k].calls, 0);
++      out[k].bytes = (uint64_t)InterlockedExchange64(&counts[k].bytes, 0);
++      out[k].ticks = (uint64_t)InterlockedExchange64(&counts[k].ticks, 0);
++   }
++}
++
++void
++mali_count_give_back(const struct mali_count in[MALI_COUNT_KINDS])
++{
++   for (unsigned k = 0; k < MALI_COUNT_KINDS; k++) {
++      InterlockedAdd64(&counts[k].calls, (LONG64)in[k].calls);
++      InterlockedAdd64(&counts[k].bytes, (LONG64)in[k].bytes);
++      InterlockedAdd64(&counts[k].ticks, (LONG64)in[k].ticks);
++   }
++}
++
++uint32_t
++mali_count_flags(void)
++{
++   return (uint32_t)flags;
++}
++
++void
++mali_count_set_flags(uint32_t f)
++{
++   InterlockedExchange(&flags, (LONG)f);
++}
++#else
++typedef int mali_count_unused;
++#endif
+diff --git a/src/util/mali_count.h b/src/util/mali_count.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..4a33bf1f004bbf297db534662197fc62a07e8fef
+--- /dev/null
++++ b/src/util/mali_count.h
+@@ -0,0 +1,87 @@
++/*
++ * Counters of the Windows Mali UMD (maliumd.dll): what the driver did on
++ * the CPU and on the GPU, by kind, so that "m5test perf" on the board can
++ * tell a GPU copy from a CPU copy and a read-back present from one that
++ * copies nothing.
++ *
++ *    uint64_t t0 = mali_count_now();
++ *    ... the operation ...
++ *    mali_count_add(MALI_COUNT_UPLOAD, bytes, t0);
++ *
++ * The sums are per process. The Panfrost winsys (malikm_drm.c) takes them
++ * about once a second and hands them to maliwddm (MW_ESCAPE_UMD), which
++ * answers with the switches its registry settings give; mali_count_flags()
++ * returns those (all on until the first answer). The kinds are the KMD's
++ * MW_UMD_* (include/maliwddm_abi.h in wddm-mali-g52), by number.
++ *
++ * Off Windows everything here is empty.
++ */
++#ifndef MALI_COUNT_H
++#define MALI_COUNT_H
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum mali_count_kind {
++   MALI_COUNT_COPY_GPU = 0,
++   MALI_COUNT_COPY_CPU = 1,
++   MALI_COUNT_COPY_CPU_BUFFER = 2,
++   MALI_COUNT_UPLOAD = 3,
++   MALI_COUNT_MAP_READ = 4,
++   MALI_COUNT_MAP_WRITE = 5,
++   MALI_COUNT_PRESENT_READBACK = 6,
++   MALI_COUNT_PRESENT_DIRECT = 7,
++   MALI_COUNT_GPU_WAIT = 8,
++   MALI_COUNT_BLT = 9,
++   MALI_COUNT_RESOLVE = 10,
++   MALI_COUNT_KINDS = 12,
++};
++
++/* maliwddm's MW_UMD_FLAG_*. */
++#define MALI_COUNT_FLAG_COPY_GPU   0x1u
++#define MALI_COUNT_FLAG_READBACK_1 0x2u
++#define MALI_COUNT_FLAG_MERGE_SUBMIT 0x4u
++#define MALI_COUNT_FLAG_COPY_BATCH 0x8u  /* UmdCopyBatch: GPU copies inside the open batches */
++#define MALI_COUNT_FLAG_VALID      0x80000000u
++
++struct mali_count {
++   uint64_t calls, bytes, ticks;
++};
++
++#ifdef _WIN32
++
++/* Now, in performance-counter ticks. */
++uint64_t mali_count_now(void);
++
++/* One call of Kind, with Bytes, that started at T0 (0: no time). */
++void mali_count_add(unsigned kind, uint64_t bytes, uint64_t t0);
++
++/* The sums since the previous take, which start again from 0. */
++void mali_count_take(struct mali_count out[MALI_COUNT_KINDS]);
++
++/* Back into the sums: a take whose report did not get through. */
++void mali_count_give_back(const struct mali_count in[MALI_COUNT_KINDS]);
++
++/* The switches maliwddm handed out; every bit set until it has. */
++uint32_t mali_count_flags(void);
++void mali_count_set_flags(uint32_t flags);
++
++#else
++
++static inline uint64_t mali_count_now(void) { return 0; }
++static inline void mali_count_add(unsigned kind, uint64_t bytes, uint64_t t0)
++{
++   (void)kind; (void)bytes; (void)t0;
++}
++static inline uint32_t mali_count_flags(void) { return ~0u; }
++
++#endif
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* MALI_COUNT_H */
+diff --git a/src/util/mali_slow.h b/src/util/mali_slow.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..e60b46bd54fb45ece8bb2a2cef41a968019cb42a
+--- /dev/null
++++ b/src/util/mali_slow.h
+@@ -0,0 +1,73 @@
++/*
++ * The slow-operation log of the Windows Mali UMD (maliumd.dll).
++ *
++ * An operation that may take long (a shader compile, a buffer allocation, a
++ * submission, a wait, a map, a present) is timed with one pair of
++ * performance-counter reads. Only when it took longer than the threshold is
++ * a line formatted and written, to C:\mali\slow\<exe>-<pid>.txt, a file of
++ * its own, apart from the entry-point log in C:\mali\log. Nothing is timed
++ * and nothing is written while the directory C:\mali\slow does not exist.
++ * The threshold is 20 ms, or the number of milliseconds in C:\mali\slow-ms.
++ *
++ *    uint64_t t0 = mali_slow_now();
++ *    ... the operation ...
++ *    MALI_SLOW(t0, "bo-create", "%llu bytes", size);
++ *
++ * The arguments after the name are evaluated only when the operation was
++ * slow. The implementation is in the d3d10umd frontend (Debug.cpp); off
++ * Windows everything here is empty.
++ */
++#ifndef MALI_SLOW_H
++#define MALI_SLOW_H
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#ifdef _WIN32
++
++/* Now, in performance-counter ticks; 0 while the log is off. */
++uint64_t mali_slow_now(void);
++
++/* The ticks since T0 when that is over the threshold, else 0. */
++uint64_t mali_slow_over(uint64_t t0);
++
++/* One line: Op took Ticks, and the detail. */
++void mali_slow_log(uint64_t ticks, const char *op, const char *fmt, ...);
++
++#define MALI_SLOW(t0, op, ...)                                    \
++   do {                                                           \
++      uint64_t mali_slow_ticks_ = mali_slow_over(t0);             \
++      if (mali_slow_ticks_)                                       \
++         mali_slow_log(mali_slow_ticks_, (op), __VA_ARGS__);      \
++   } while (0)
++
++#else
++
++static inline uint64_t mali_slow_now(void) { return 0; }
++#define MALI_SLOW(t0, op, ...) do { (void)(t0); } while (0)
++
++#endif
++
++#ifdef __cplusplus
++}
++
++#ifdef _WIN32
++/* For a function with several returns: the line is written when the scope
++ * ends. Fmt and up to three numbers may be set at any point before. */
++struct MaliSlowScope {
++   const char *op;
++   uint64_t t0;
++   const char *fmt;
++   unsigned long long a, b, c;
++
++   explicit MaliSlowScope(const char *name)
++      : op(name), t0(mali_slow_now()), fmt(""), a(0), b(0), c(0) {}
++   ~MaliSlowScope() { MALI_SLOW(t0, op, fmt, a, b, c); }
++};
++#endif
++#endif
++
++#endif /* MALI_SLOW_H */
+diff --git a/src/util/mali_wassert.c b/src/util/mali_wassert.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..cdade2c4b77ccfcf5fd4a3ae974e6168276f26b9
+--- /dev/null
++++ b/src/util/mali_wassert.c
+@@ -0,0 +1,109 @@
++/*
++ * Assertions, without the message box. Windows only.
++ *
++ * The wddm-mali-g52 build passes -D_wassert=mali_wassert, so every assert()
++ * compiled with it calls through the pointer at the bottom of this file
++ * instead of the C runtime. The runtime's version puts up an
++ * Abort/Retry/Ignore box and waits; inside dwm.exe or LogonUI.exe that box
++ * sits on the secure desktop where no key reaches it, and the process stops
++ * for good with nothing recorded.
++ *
++ * This one writes the assertion to C:\mali\log\<exe>-<pid>-assert.txt (when
++ * that directory exists), to stderr and to the debugger, and returns, which
++ * is what Ignore does. It lives in mesautil so that the build's own tools
++ * link too.
++ */
++#ifdef _WIN32
++
++#include <windows.h>
++#include <stdio.h>
++#include <string.h>
++
++/* Append to C:\\mali\\log\\<exe>-<pid>-assert.txt, if that directory exists. */
++static void
++mali_log_append(const char *buf, int len)
++{
++   static HANDLE log = NULL;
++   DWORD done;
++
++   if (log == NULL) {
++      HANDLE h = INVALID_HANDLE_VALUE;
++      if (GetFileAttributesA("C:\\mali\\log") != INVALID_FILE_ATTRIBUTES) {
++         char exe[MAX_PATH], path[MAX_PATH];
++         const char *base = exe;
++         DWORD n = GetModuleFileNameA(NULL, exe, sizeof exe);
++         exe[n < sizeof exe ? n : sizeof exe - 1] = 0;
++         for (const char *c = exe; *c; c++)
++            if (*c == '\\' || *c == '/')
++               base = c + 1;
++         snprintf(path, sizeof path, "C:\\mali\\log\\%s-%lu-assert.txt", base,
++                  (unsigned long)GetCurrentProcessId());
++         h = CreateFileA(path, FILE_APPEND_DATA,
++                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                         NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
++      }
++      if (InterlockedCompareExchangePointer((PVOID volatile *)&log, h, NULL) != NULL &&
++          h != INVALID_HANDLE_VALUE)
++         CloseHandle(h);
++   }
++   if (log != INVALID_HANDLE_VALUE)
++      WriteFile(log, buf, (DWORD)len, &done, NULL);
++}
++
++static void __cdecl
++mali_wassert_impl(const wchar_t *message, const wchar_t *file, unsigned line)
++{
++   static volatile LONG count = 0;
++   char buf[1024];
++   int len;
++
++   if (InterlockedIncrement(&count) > 2000)
++      return;
++   len = snprintf(buf, sizeof buf, "%10lu %5lu ASSERT %ls:%u: %ls\n",
++                  (unsigned long)GetTickCount(), (unsigned long)GetCurrentThreadId(),
++                  file, line, message);
++   if (len <= 0)
++      return;
++   if (len >= (int)sizeof buf)
++      len = (int)sizeof buf - 1;
++   OutputDebugStringA(buf);
++   fputs(buf, stderr);
++   mali_log_append(buf, len);
++}
++
++/* Mesa's own messages (mesa_loge and friends) go to stderr and the debugger,
++ * which nobody reads inside a shell process. Called from util/log.c. */
++void
++mali_log_line(const char *msg)
++{
++   static volatile LONG count = 0;
++   char buf[1024];
++   int len;
++
++   if (InterlockedIncrement(&count) > 2000)
++      return;
++   len = snprintf(buf, sizeof buf, "%10lu %5lu MESA %s%s",
++                  (unsigned long)GetTickCount(), (unsigned long)GetCurrentThreadId(), msg,
++                  (msg[0] && msg[strlen(msg) - 1] == '\n') ? "" : "\n");
++   if (len <= 0)
++      return;
++   if (len >= (int)sizeof buf)
++      len = (int)sizeof buf - 1;
++   mali_log_append(buf, len);
++}
++
++/* What "__declspec(dllimport) mali_wassert" resolves to. */
++void (__cdecl *__imp_mali_wassert)(const wchar_t *, const wchar_t *, unsigned) = mali_wassert_impl;
++
++#ifndef _DLL
++/* With the static C runtime (/MT, the x64 and x86 builds for emulated
++ * processes) assert.h does not declare _wassert dllimport: the calls name
++ * the function itself, and nothing above defines that. */
++void __cdecl
++mali_wassert(const wchar_t *message, const wchar_t *file, unsigned line)
++{
++   mali_wassert_impl(message, file, line);
++}
++#endif
++
++#endif
+diff --git a/src/util/meson.build b/src/util/meson.build
+index 0c21690a4dec38f0db0c8b8e96c1a4a851650901..a065262ec2b2384bee2ce9f899ad032912a1a455 100644
+--- a/src/util/meson.build
++++ b/src/util/meson.build
+@@ -164,6 +164,9 @@ files_mesa_util = files(
+   'u_mm.h',
+   'u_pack_color.h',
+   'u_debug.c',
++  'mali_wassert.c',
++  'mali_count.c',
++  'mali_count.h',
+   'u_debug.h',
+   'u_debug_memory.c',
+   'u_cpu_detect.c',
+diff --git a/src/util/os_mman.h b/src/util/os_mman.h
+index 1567ee7607913d08becc319bbf698bdeddc5ec2d..250f0f04c931dc32530ef2a6c0504862beadfee7 100644
+--- a/src/util/os_mman.h
++++ b/src/util/os_mman.h
+@@ -40,7 +40,8 @@
+ 
+ #include "util/detect_os.h"
+ 
+-#if DETECT_OS_POSIX
++#if DETECT_OS_POSIX || DETECT_OS_WINDOWS
++/* On Windows this is the mapping shim Panfrost's Windows build provides. */
+ #  include <sys/mman.h>
+ #else
+ #  error Unsupported OS
+@@ -64,6 +65,12 @@ extern "C" {
+ #  define os_mmap(addr, length, prot, flags, fd, offset) \
+              mmap(addr, length, prot, flags, fd, offset)
+ 
++#if DETECT_OS_WINDOWS
++static inline int os_munmap(void *addr, size_t length)
++{
++   return munmap(addr, length);
++}
++#else
+ static inline int os_munmap(void *addr, size_t length)
+ {
+    /* Copied from configure code generated by AC_SYS_LARGEFILE */
+@@ -76,6 +83,7 @@ static inline int os_munmap(void *addr, size_t length)
+    return munmap(addr, length);
+ }
+ #endif
++#endif
+ 
+ 
+ #ifdef __cplusplus
+diff --git a/src/util/u_atomic.h b/src/util/u_atomic.h
+index ad92dca33065afff0b931df78fdff04bf4226389..09f0bdb54513b54c4b9f3944bdf3a943e84ac7c7 100644
+--- a/src/util/u_atomic.h
++++ b/src/util/u_atomic.h
+@@ -22,6 +22,10 @@
+  */
+ #if defined(__sun)
+ #define PIPE_ATOMIC_OS_SOLARIS
++#elif defined(__clang__)
++/* clang-cl defines _MSC_VER but does not declare the MSVC ARM64 interlocked
++ * intrinsics this header would use; it has the GCC __atomic builtins. */
++#define PIPE_ATOMIC_GCC_INTRINSIC
+ #elif defined(_MSC_VER)
+ #define PIPE_ATOMIC_MSVC_INTRINSIC
+ #elif defined(__GNUC__)
+diff --git a/src/util/u_math.c b/src/util/u_math.c
+index 5683766a417ec90c062ea5f7f8b57fcef24cb2e2..5c8e327a83237b5358d6bf020bb074c67f76d811 100644
+--- a/src/util/u_math.c
++++ b/src/util/u_math.c
+@@ -100,7 +100,7 @@ util_fpstate_get(void)
+    {
+ #ifdef HAVE___BUILTIN_AARCH64_GET_FPCR
+       fpstate = (unsigned)__builtin_aarch64_get_fpcr();
+-#elif DETECT_CC_MSVC
++#elif DETECT_CC_MSVC && !defined(__clang__) /* clang-cl: no ARM64_FPCR */
+       fpstate = (unsigned)_ReadStatusReg(ARM64_FPCR);
+ #else
+       uint64_t fpcr;
+@@ -169,7 +169,7 @@ util_fpstate_set(unsigned fpstate)
+    {
+ #ifdef HAVE___BUILTIN_AARCH64_SET_FPCR
+       __builtin_aarch64_set_fpcr(fpstate);
+-#elif DETECT_CC_MSVC
++#elif DETECT_CC_MSVC && !defined(__clang__) /* clang-cl: no ARM64_FPCR */
+       _WriteStatusReg(ARM64_FPCR, fpstate);
+ #else
+       uint64_t fpcr = fpstate;
+diff --git a/subprojects/DirectX-Headers.wrap b/subprojects/DirectX-Headers.wrap
+new file mode 100644
+index 0000000000000000000000000000000000000000..3ac408ecb537a3de5f38943acf5dfe80d3c6cd83
+--- /dev/null
++++ b/subprojects/DirectX-Headers.wrap
+@@ -0,0 +1,6 @@
++[wrap-git]
++directory = DirectX-Headers-1.0
++
++url = https://github.com/microsoft/DirectX-Headers.git
++revision = v1.619.1
++depth = 1

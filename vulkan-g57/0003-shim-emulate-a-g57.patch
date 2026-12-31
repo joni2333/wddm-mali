@@ -1,0 +1,22 @@
+libdrm shim: MALIKM_FAKE_GPU=g57 makes the emulated device a Mali-G57, for the
+test of the Vulkan driver on the build runner.
+
+diff --git a/include/win32-compat/malikm_drm.c b/include/win32-compat/malikm_drm.c
+index cbcbb8f25b9f354bed216cb108f2d0fba8e90e8d..3ef82ccc42304cf82e99197aa10ce65d7b070c63 100644
+--- a/include/win32-compat/malikm_drm.c
++++ b/include/win32-compat/malikm_drm.c
+@@ -3766,6 +3766,14 @@ fake_drm(uint32_t nr, uint8_t *b, uint32_t size)
+           a->param != DRM_PANFROST_PARAM_SELECTED_COHERENCY)
+          return -MK_EINVAL;
+       a->value = v[a->param];
++      /* MALIKM_FAKE_GPU=g57: the Mali-G57 MC2 of the MT6789. */
++      const char *gpu = getenv("MALIKM_FAKE_GPU");
++      if (gpu && !strcmp(gpu, "g57")) {
++         if (a->param == DRM_PANFROST_PARAM_GPU_PROD_ID)
++            a->value = 0x9093;
++         else if (a->param == DRM_PANFROST_PARAM_SHADER_PRESENT)
++            a->value = 0x5;
++      }
+       return 0;
+    }
+    case MALIKM_NR_PANFROST_CREATE_BO: {

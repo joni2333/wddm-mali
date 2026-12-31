@@ -1,0 +1,17 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0
+# Stand-in for glslangValidator on the Windows ARM64 build: the compute shader
+# headers are compiled by the Linux job and this copies the one with the
+# requested name.
+import os, shutil, sys
+a = sys.argv[1:]
+if "--version" in a:
+    print("Glslang Version: 11:14.0.0")
+    sys.exit(0)
+out = a[a.index("-o") + 1]
+dep = a[a.index("--depfile") + 1] if "--depfile" in a else None
+src = os.path.join(os.environ["LIBPAN_PREBUILT"], os.path.basename(out))
+shutil.copyfile(src, out)
+if dep:
+    with open(dep, "w") as f:
+        f.write("%s: %s\n" % (out.replace("\\", "/"), src.replace("\\", "/")))
