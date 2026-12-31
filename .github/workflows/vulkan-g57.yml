@@ -20,6 +20,8 @@ env:
   PANVK_URL: https://github.com/JimVulkan/mali-panvk.git
   PANVK_REV: f43437501d8cd8c0733327adaf87d818d86ce64b
   VKHEADERS_TAG: v1.4.370
+  MESA_TAG: mesa-26.2.0
+  MESA_URL: https://github.com/chaotic-cx/mesa-mirror.git
 
 jobs:
   shaders:
@@ -120,6 +122,10 @@ jobs:
           # The community tree left out the Windows part of the Vulkan headers.
           $h = "https://raw.githubusercontent.com/KhronosGroup/Vulkan-Headers/$env:VKHEADERS_TAG/include/vulkan/vulkan_win32.h"
           Invoke-WebRequest $h -OutFile mesa\include\vulkan\vulkan_win32.h
+          # ... and Mesa's getopt, which MSVC-like compilers need.
+          git clone -q --depth 1 --filter=blob:none --sparse --branch $env:MESA_TAG $env:MESA_URL upstream
+          git -C upstream sparse-checkout set src/getopt
+          Copy-Item -Recurse upstream\src\getopt mesa\src\getopt
       - name: Configure
         shell: pwsh
         run: |
