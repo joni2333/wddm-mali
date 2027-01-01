@@ -1975,6 +1975,7 @@ static struct {
    uint32_t n, cap;
    uint32_t *bos;
    uint32_t merged, alone;      /* for the log: merged pairs, kept chains sent alone */
+   uint32_t flags;              /* the kept chain's MW_SLOT_* bits */
 } wmerge;
 
 static int
@@ -1989,11 +1990,29 @@ merge_on(void)
 struct wchain {
    uint64_t jc;
    unsigned slot;               /* 0 fragment, 1 vertex/tiler/compute */
+   uint32_t flags;              /* MW_SLOT_* above the slot, 0 without Parallel */
    const uint32_t *bos;
    uint32_t n;
 };
 
 static struct wbo *wddm_bo(uint32_t h);
+
+/* What Panfrost says about running chains side by side (pan_jm.c: bit 30
+ * and the tiler heap's number in bits 16 to 23 of the requirements), as the
+ * KMD takes it. Nothing unless it offers that (setting Parallel): an older
+ * KMD refuses the bits. */
+static uint32_t
+slot_flags(uint32_t requirements)
+{
+   uint32_t f = mali_count_flags(), out;
+
+   if (f == 0xFFFFFFFFu || !(f & MW_UMD_FLAG_VALID) || !(f & MW_UMD_FLAG_OVERLAP))
+      return 0;
+   out = ((requirements >> 16) & 0xFFu) << MW_SLOT_HEAP_SHIFT;
+   if (requirements & (1u << 30))
+      out |= MW_SLOT_OVERLAP_OK;
+   return out;
+}
 
 /*
  * A surface opened from another process is listed as read. dxgkrnl gives
@@ -2095,7 +2114,7 @@ wsubmit(const struct wchain *c, unsigned chains)
    MW_COMMAND *cmd = wcmd;
    for (unsigned k = 0; k < chains; k++) {
       cmd[k].Type = MW_CMD_JOB;
-      cmd[k].Slot = c[k].slot;
+      cmd[k].Slot = c[k].slot | c[k].flags;
       cmd[k].Jc = c[k].jc;
    }
    slow_t0 = mali_slow_now();
@@ -2138,6 +2157,7 @@ wmerge_flush(void)
    wmerge.pending = 0;
    c.jc = wmerge.jc;
    c.slot = 1;
+   c.flags = wmerge.flags;
    c.bos = wmerge.bos;
    c.n = wmerge.n;
    r = wsubmit(&c, 1);
@@ -3501,6 +3521,7 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
          return -MK_E2BIG;
       c[1].jc = a->jc;
       c[1].slot = (a->requirements & PANFROST_JD_REQ_FS) ? 0 : 1;
+      c[1].flags = slot_flags(a->requirements);
       c[1].bos = bos;
       c[1].n = a->bo_handle_count;
       if (wmerge.pending) {
@@ -3509,6 +3530,7 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
             int r;
             c[0].jc = wmerge.jc;
             c[0].slot = 1;
+            c[0].flags = wmerge.flags;
             c[0].bos = wmerge.bos;
             c[0].n = wmerge.n;
             wmerge.pending = 0;
@@ -3546,6 +3568,7 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
             memcpy(wmerge.bos, bos, a->bo_handle_count * sizeof(*bos));
          wmerge.n = a->bo_handle_count;
          wmerge.jc = a->jc;
+         wmerge.flags = c[1].flags;
          wmerge.dev = wactive;
          wmerge.pending = 1;
          return 0;

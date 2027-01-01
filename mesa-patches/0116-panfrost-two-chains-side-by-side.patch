@@ -1,0 +1,188 @@
+diff -urN a/src/gallium/drivers/panfrost/pan_device.c b/src/gallium/drivers/panfrost/pan_device.c
+--- a/src/gallium/drivers/panfrost/pan_device.c	2027-01-01 18:04:01.847137054 +0100
++++ b/src/gallium/drivers/panfrost/pan_device.c	2027-01-01 18:04:01.884799085 +0100
+@@ -160,6 +160,7 @@
+    if (dev->model) {
+       pthread_mutex_destroy(&dev->submit_lock);
+       panfrost_bo_unreference(dev->tiler_heap);
++      panfrost_bo_unreference(dev->tiler_heap2);
+       panfrost_bo_unreference(dev->sample_positions);
+       panfrost_bo_cache_evict_all(dev);
+       pthread_mutex_destroy(&dev->bo_cache.lock);
+diff -urN a/src/gallium/drivers/panfrost/pan_device.h b/src/gallium/drivers/panfrost/pan_device.h
+--- a/src/gallium/drivers/panfrost/pan_device.h	2027-01-01 18:04:01.838904683 +0100
++++ b/src/gallium/drivers/panfrost/pan_device.h	2027-01-01 18:04:01.883486439 +0100
+@@ -145,6 +145,13 @@
+ 
+    struct panfrost_bo *tiler_heap;
+ 
++   /* Two chains side by side: a second heap of the same size, made when
++    * first needed; batches with draws take turns. t20_writes: a fragment
++    * shader has written memory once, so nothing overlaps any more. */
++   struct panfrost_bo *tiler_heap2;
++   unsigned t20_heap_turn;
++   bool t20_writes;
++
+    /* The tiler heap is shared by all contexts, and is written by tiler
+     * jobs and read by fragment job. We need to ensure that a
+     * vertex/tiler job chain from one context is not inserted between
+diff -urN a/src/gallium/drivers/panfrost/pan_jm.c b/src/gallium/drivers/panfrost/pan_jm.c
+--- a/src/gallium/drivers/panfrost/pan_jm.c	2027-01-01 18:04:01.823947853 +0100
++++ b/src/gallium/drivers/panfrost/pan_jm.c	2027-01-01 18:04:01.886884149 +0100
+@@ -17,6 +17,73 @@
+ #include "pan_precomp.h"
+ #include "pan_trace.h"
+ 
++#ifdef _WIN32
++#include "util/mali_count.h"
++#include "util/u_atomic.h"
++#endif
++
++/* What the shim (win32-compat/malikm_drm.c) hands on to maliwddm, in
++ * submit.requirements above Linux's bits. */
++#define T20_REQ_OVERLAP   (1u << 30)
++#define T20_REQ_HEAP(id)  ((uint32_t)(id) << 16)
++
++#if PAN_ARCH >= 6
++/* The heap for a batch that is about to draw. */
++static struct panfrost_bo *
++jm_batch_heap(struct panfrost_batch *batch, struct panfrost_device *dev)
++{
++#ifdef _WIN32
++   uint32_t flags = mali_count_flags();
++   if (flags != 0xFFFFFFFFu && (flags & 0x10 /* MW_UMD_FLAG_OVERLAP */)) {
++      if (p_atomic_inc_return(&dev->t20_heap_turn) & 1) {
++         struct panfrost_bo *second = p_atomic_read(&dev->tiler_heap2);
++         if (!second) {
++            second = panfrost_bo_create(dev, panfrost_bo_size(dev->tiler_heap),
++                                        PAN_BO_INVISIBLE | PAN_BO_GROWABLE, "Tiler heap 2");
++            if (second &&
++                p_atomic_cmpxchg_ptr(&dev->tiler_heap2, NULL, second) != NULL) {
++               panfrost_bo_unreference(second);
++               second = dev->tiler_heap2;
++            }
++         }
++         if (second)
++            return batch->jm.heap = second;
++      }
++      return batch->jm.heap = dev->tiler_heap;
++   }
++#endif
++   return dev->tiler_heap;
++}
++#endif
++
++/* Which heap, as a number the kernel can compare: 1 to 255. */
++static unsigned
++jm_heap_id(const struct panfrost_bo *bo)
++{
++   return 1 + (((uint32_t)(bo->ptr.gpu >> 21) * 2654435761u) >> 24) % 255;
++}
++
++/* Whether this draw's vertex stage could read what an earlier batch's
++ * fragment stage wrote. */
++static void
++jm_note_draw(struct panfrost_batch *batch)
++{
++   struct panfrost_context *ctx = batch->ctx;
++   struct panfrost_device *dev = pan_device(ctx->base.screen);
++
++   if (ctx->ssbo_mask[MESA_SHADER_FRAGMENT] || ctx->image_mask[MESA_SHADER_FRAGMENT])
++      dev->t20_writes = true;
++   for (unsigned i = 0; i < batch->key.nr_cbufs; i++) {
++      if (batch->key.cbufs[i].texture &&
++          batch->key.cbufs[i].texture->target == PIPE_BUFFER)
++         dev->t20_writes = true;
++   }
++   if (ctx->sampler_view_count[MESA_SHADER_VERTEX] || ctx->ssbo_mask[MESA_SHADER_VERTEX] ||
++       ctx->image_mask[MESA_SHADER_VERTEX] || ctx->streamout.num_targets ||
++       ctx->prog[MESA_SHADER_GEOMETRY])
++      batch->jm.unsafe = true;
++}
++
+ #if PAN_ARCH >= 10
+ #error "JM helpers are only used for gen < 10"
+ #endif
+@@ -88,6 +155,11 @@
+    submit.out_sync = out_sync;
+    submit.jc = first_job_desc;
+    submit.requirements = reqs;
++   if (batch->jm.heap) {
++      submit.requirements |= T20_REQ_HEAP(jm_heap_id(batch->jm.heap));
++      if (!(reqs & PANFROST_JD_REQ_FS) && !batch->jm.unsafe && !dev->t20_writes)
++         submit.requirements |= T20_REQ_OVERLAP;
++   }
+ 
+    if (ctx->in_sync_fd >= 0) {
+       ret = drmSyncobjImportSyncFile(panfrost_device_fd(dev), ctx->in_sync_obj,
+@@ -143,7 +215,7 @@
+     */
+    if (batch->jm.jobs.vtc_jc.first_tiler)
+       bo_handles[submit.bo_handle_count++] =
+-         panfrost_bo_handle(dev->tiler_heap);
++         panfrost_bo_handle(batch->jm.heap ? batch->jm.heap : dev->tiler_heap);
+ 
+    /* Always used on Bifrost, occassionally used on Midgard */
+    bo_handles[submit.bo_handle_count++] =
+@@ -318,6 +390,9 @@
+ {
+    PAN_TRACE_FUNC(PAN_TRACE_GL_JM);
+ 
++   /* compute shares the vertex/tiler chain and may read anything */
++   batch->jm.unsafe = true;
++
+    struct pan_ptr t = pan_pool_alloc_desc(&batch->pool.base, COMPUTE_JOB);
+ 
+    /* Invoke according to the grid info */
+@@ -419,12 +494,13 @@
+       return tiler_desc;
+ 
+    struct pan_ptr t = pan_pool_alloc_desc(&batch->pool.base, TILER_HEAP);
++   struct panfrost_bo *heap_bo = jm_batch_heap(batch, dev);
+ 
+    pan_cast_and_pack(t.cpu, TILER_HEAP, heap) {
+-      heap.size = panfrost_bo_size(dev->tiler_heap);
+-      heap.base = dev->tiler_heap->ptr.gpu;
+-      heap.bottom = dev->tiler_heap->ptr.gpu;
+-      heap.top = dev->tiler_heap->ptr.gpu + panfrost_bo_size(dev->tiler_heap);
++      heap.size = panfrost_bo_size(heap_bo);
++      heap.base = heap_bo->ptr.gpu;
++      heap.bottom = heap_bo->ptr.gpu;
++      heap.top = heap_bo->ptr.gpu + panfrost_bo_size(heap_bo);
+    }
+ 
+    uint64_t heap = t.gpu;
+@@ -878,6 +954,7 @@
+ GENX(jm_launch_xfb)(struct panfrost_batch *batch,
+                     const struct pipe_draw_info *info, unsigned count)
+ {
++   batch->jm.unsafe = true;
+    PAN_TRACE_FUNC(PAN_TRACE_GL_JM);
+ 
+    struct pan_ptr t = pan_pool_alloc_desc(&batch->pool.base, COMPUTE_JOB);
+@@ -955,6 +1032,8 @@
+ {
+    PAN_TRACE_FUNC(PAN_TRACE_GL_JM);
+ 
++   jm_note_draw(batch);
++
+    struct panfrost_context *ctx = batch->ctx;
+    struct panfrost_compiled_shader *vs = ctx->prog[MESA_SHADER_VERTEX];
+    bool secondary_shader = vs->info.vs.secondary_enable;
+diff -urN a/src/gallium/drivers/panfrost/pan_jm.h b/src/gallium/drivers/panfrost/pan_jm.h
+--- a/src/gallium/drivers/panfrost/pan_jm.h	2027-01-01 18:04:01.831378380 +0100
++++ b/src/gallium/drivers/panfrost/pan_jm.h	2027-01-01 18:04:01.883320043 +0100
+@@ -21,6 +21,13 @@
+       /* Fragment job, only one per batch. */
+       uint64_t frag;
+    } jobs;
++
++   /* Two chains side by side (maliwddm, setting Parallel): the tiler heap
++    * this batch uses (NULL: the device's first), and whether its
++    * vertex/tiler chain may read something an earlier fragment chain
++    * writes. */
++   struct panfrost_bo *heap;
++   bool unsafe;
+ };
+ 
+ #if defined(PAN_ARCH) && PAN_ARCH < 10

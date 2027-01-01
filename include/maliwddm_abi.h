@@ -61,6 +61,17 @@ typedef struct _MW_COMMAND {
     mw_u64 Jc;                          /* GPU address of the first job header */
 } MW_COMMAND;
 
+/* MW_COMMAND.Slot carries, above the slot number, what the KMD may run side
+ * by side (MW_UMD_FLAG_OVERLAP). MW_SLOT_OVERLAP_OK, on a vertex/tiler chain:
+ * it reads nothing that an earlier fragment chain writes, so it may run while
+ * that chain is still on the GPU. MW_SLOT_HEAP: which tiler heap the batch
+ * uses (0: not said), a hash of its address; two chains only overlap on
+ * different heaps. */
+#define MW_SLOT_MASK            0x000000FFu
+#define MW_SLOT_OVERLAP_OK      0x00000100u
+#define MW_SLOT_HEAP_SHIFT      16
+#define MW_SLOT_HEAP(s)         (((s) >> MW_SLOT_HEAP_SHIFT) & 0xFFu)
+
 /* At most this many commands per render; also the DMA buffer private data. */
 #define MW_MAX_COMMANDS         32
 
@@ -265,6 +276,7 @@ typedef struct _MW_UMD_COUNT {
 #define MW_UMD_FLAG_COPY_BATCH  0x8     /* UmdCopyBatch (on unless 0): a GPU copy is a draw in
                                          * the batches the UMD has open, not two flushes and
                                          * a job of its own (docs/PERF.md, "DWM's copies") */
+#define MW_UMD_FLAG_OVERLAP     0x10    /* setting Parallel: the KMD takes the MW_SLOT_* bits */
 #define MW_UMD_FLAG_VALID       0x80000000u
 
 typedef struct _MW_ESCAPE_UMD_DATA {
