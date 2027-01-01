@@ -969,6 +969,8 @@ static struct {
           Lock, Unlock, Render, Escape, EnumAdapters2, WaitForIdle;
    /* WDDM 2.x residency; optional, used only when the KMD asks for it */
    KMT_FN CreatePagingQueue, MakeResident;
+   /* a second way to map a buffer for reading (optional): w_lock_read */
+   KMT_FN Lock2, Unlock2;
    /* A CPU event per submission (optional): see w_render_inner */
    KMT_FN SignalSynchronizationObject2;
    /* OpenGL's window present (optional): malikm_present_window */
@@ -1004,6 +1006,8 @@ struct wbo {
     * from (malikm_present_begin_create): exportable, like vdec, so that
     * Panfrost marks it shared and neither caches nor replaces its BO. */
    int present;
+   /* cpu was mapped with Lock2: give it back with Unlock2 */
+   int lock2;
 };
 static struct wbo *wbo;
 static uint32_t wbo_cap;
@@ -1412,6 +1416,7 @@ wddm_init(void)
    R(CreateDevice); R(DestroyDevice); R(CreateContext); R(CreateAllocation); R(DestroyAllocation);
    R(Lock); R(Unlock); R(Render); R(Escape); R(EnumAdapters2); R(WaitForIdle);
    R(CreatePagingQueue); R(MakeResident); R(SignalSynchronizationObject2);
+   R(Lock2); R(Unlock2);
 #undef R
    if (!kmt.CreateDevice || !kmt.CreateContext || !kmt.CreateAllocation || !kmt.DestroyAllocation ||
        !kmt.Lock || !kmt.Unlock || !kmt.Render || !kmt.Escape || !kmt.EnumAdapters2 || !kmt.WaitForIdle)
@@ -3208,6 +3213,52 @@ malikm_shared_end(void)
    return ret;
 }
 
+/* The CPU's view of a cached present buffer. Lock with IgnoreSync, as for
+ * every other buffer, is refused for one (2027-01-01), so: without it (the
+ * GPU is done with the buffer by then), then Lock2. */
+static void *
+w_lock_read(struct wbo *bo)
+{
+   void *p = w_lock(bo->h);
+
+   if (p || ddi.on)
+      return p;
+   D3DKMT_LOCK l = {0};
+   l.hDevice = wdevice;
+   l.hAllocation = bo->h;
+   NTSTATUS st = kmt.Lock(&l);
+   if (st >= 0 && l.pData)
+      return l.pData;
+   NTSTATUS st2 = (NTSTATUS)0xC0000002L;
+   if (kmt.Lock2 && kmt.Unlock2) {
+      D3DKMT_LOCK2 l2 = {0};
+      l2.hDevice = wdevice;
+      l2.hAllocation = bo->h;
+      st2 = kmt.Lock2(&l2);
+      if (st2 >= 0 && l2.pData) {
+         bo->lock2 = 1;
+         return l2.pData;
+      }
+   }
+   fprintf(stderr, "read-back: Lock said 0x%08lx, Lock2 said 0x%08lx\n",
+           (unsigned long)st, (unsigned long)st2);
+   return NULL;
+}
+
+static void
+w_unlock_bo(struct wbo *bo)
+{
+   if (!bo->lock2) {
+      w_unlock(bo->h);
+      return;
+   }
+   D3DKMT_UNLOCK2 u = {0};
+   u.hDevice = wdevice;
+   u.hAllocation = bo->h;
+   kmt.Unlock2(&u);
+   bo->lock2 = 0;
+}
+
 /* A present surface's pixels for a reader in this process, on cached pages.
  * The GPU must have finished writing it. The kernel cleans and invalidates
  * the CPU's caches for it (MW_ESCAPE_CPU_READ; a program may not); NULL
@@ -3232,7 +3283,7 @@ malikm_present_read(unsigned allocation, unsigned long long bytes)
             break;
          }
          if (!bo->cpu)
-            bo->cpu = w_lock(bo->h);
+            bo->cpu = w_lock_read(bo);
          if (!bo->cpu) {
             fprintf(stderr, "read-back: allocation 0x%x could not be locked\n", allocation);
             break;
@@ -3636,7 +3687,7 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
                  ((struct drm_gem_close *)b)->handle, (unsigned long long)bo->va);
       if (bo->cpu) {
          uint64_t slow_t0 = mali_slow_now();
-         w_unlock(bo->h);
+         w_unlock_bo(bo);
          MALI_SLOW(slow_t0, "bo-unmap", "pfnUnlockCb at close, %llu bytes",
                    (unsigned long long)bo->size);
       }
