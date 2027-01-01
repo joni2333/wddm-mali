@@ -971,6 +971,8 @@ static struct {
    KMT_FN CreatePagingQueue, MakeResident;
    /* A CPU event per submission (optional): see w_render_inner */
    KMT_FN SignalSynchronizationObject2;
+   /* OpenGL's window present (optional): malikm_present_window */
+   KMT_FN Present;
 } kmt;
 
 struct wbo {
@@ -1409,7 +1411,7 @@ wddm_init(void)
 #define R(n) kmt.n = kmt_resolve(#n)
    R(CreateDevice); R(DestroyDevice); R(CreateContext); R(CreateAllocation); R(DestroyAllocation);
    R(Lock); R(Unlock); R(Render); R(Escape); R(EnumAdapters2); R(WaitForIdle);
-   R(CreatePagingQueue); R(MakeResident); R(SignalSynchronizationObject2);
+   R(CreatePagingQueue); R(MakeResident); R(SignalSynchronizationObject2); R(Present);
 #undef R
    if (!kmt.CreateDevice || !kmt.CreateContext || !kmt.CreateAllocation || !kmt.DestroyAllocation ||
        !kmt.Lock || !kmt.Unlock || !kmt.Render || !kmt.Escape || !kmt.EnumAdapters2 || !kmt.WaitForIdle)
@@ -3206,6 +3208,36 @@ malikm_shared_end(void)
    return ret;
 }
 
+/* Put a present surface (malikm_present_begin_create) into a window through
+ * the kernel, for a process without a Direct3D runtime: maliwddm blts it, as
+ * for a Direct3D program's blt present, and the CPU reads it nowhere in user
+ * mode. The GPU must have finished writing it. The NTSTATUS of the present. */
+long
+malikm_present_window(unsigned allocation, void *hwnd, unsigned w, unsigned h)
+{
+   long ret = (long)0xC00000BB;  /* STATUS_NOT_SUPPORTED */
+
+   wlock(__func__);
+   wselect(&wdevs[0]);
+   if (wddm > 0 && !ddi.on && kmt.Present && allocation) {
+      RECT r = {0, 0, (LONG)w, (LONG)h};
+      D3DKMT_PRESENT p;
+
+      memset(&p, 0, sizeof(p));
+      p.hContext = wcontext;
+      p.hWindow = (HWND)hwnd;
+      p.hSource = allocation;
+      p.SrcRect = r;
+      p.DstRect = r;
+      p.SubRectCnt = 1;
+      p.pSrcSubRects = &r;
+      p.Flags.Blt = 1;
+      ret = (long)kmt.Present(&p);
+   }
+   wunlock();
+   return ret;
+}
+
 /* Give the resource's allocations back to the runtime: the creator's are
  * destroyed when the last process lets go, an opener's are closed. Called
  * after d3d10umd has flushed and dropped its reference. */
@@ -3279,7 +3311,10 @@ wddm_drm(uint32_t nr, uint8_t *b, uint32_t size)
       } priv;
       D3DDDI_ALLOCATIONINFO ai = {0};
       MW_ESCAPE_ALLOC_INFO_DATA where = {0};
-      int shared = ddi.on && !shared_next.done ? shared_next.mode : 0;
+      /* A present surface is a BO of the device itself: OpenGL, which has no
+       * Direct3D runtime in the process, makes one as well. */
+      int shared = (ddi.on || shared_next.mode == SHARED_PRESENT) && !shared_next.done
+                      ? shared_next.mode : 0;
       unsigned long long t0 = malikm_perf_now();
       uint64_t slow_t0 = mali_slow_now();
 

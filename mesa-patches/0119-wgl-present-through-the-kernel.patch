@@ -1,0 +1,171 @@
+From: T20 port <noreply@localhost>
+Subject: [PATCH] wgl: present a Panfrost window through the kernel, on request
+
+The GDI present has the CPU read the whole frame from uncached memory (15.6 ms
+at 1920x1080 on the MT6789). With T20_GL_DIREKT=1 or C:\mali\gl-direkt the GPU
+copies the frame into a present surface and D3DKMTPresent blts it from cached
+pages in the kernel (malikm_present_window). GDI stays the fallback.
+
+---
+diff --git a/src/gallium/targets/wgl/wgl.c b/src/gallium/targets/wgl/wgl.c
+--- a/src/gallium/targets/wgl/wgl.c
++++ b/src/gallium/targets/wgl/wgl.c
+@@ -74,6 +74,8 @@
+ #include "util/xmlconfig.h"
+ #include "util/u_inlines.h"
+ #include "util/format/u_format.h"
++#include "util/os_time.h"
++#include "frontend/winsys_handle.h"
+ 
+ /* Arm Mali through Panfrost (wddm-mali-g52). The libdrm shim in libpankmod
+  * (win32-compat/malikm_drm.c) has no runtime device in an OpenGL process:
+@@ -127,6 +129,137 @@
+ static struct pipe_context *wgl_pan_present_ctx;
+ 
+ /*
++ * The other way into the window: the GPU copies the frame into a surface
++ * maliwddm can blt from and the kernel presents that, so that no user-mode
++ * code reads the frame. Off unless asked for: T20_GL_DIREKT=1, or the file
++ * C:\\mali\\gl-direkt (T20_GL_DIREKT=0 overrides the file). A failure
++ * turns it off for the process and the frame goes the GDI way.
++ */
++void malikm_present_begin_create(void *hRTDevice, unsigned w, unsigned h, unsigned pitch);
++unsigned malikm_shared_end(void);
++long malikm_present_window(unsigned allocation, void *hwnd, unsigned w, unsigned h);
++
++#define WGL_PAN_SURFACES 4
++static SRWLOCK wgl_pan_surf_lock = SRWLOCK_INIT;
++static struct {
++   HWND window;
++   struct pipe_resource *copy;
++   unsigned allocation;
++} wgl_pan_surf[WGL_PAN_SURFACES];
++static unsigned wgl_pan_surf_next;
++static bool wgl_pan_direct_broken;
++
++static bool
++wgl_pan_direct_wanted(void)
++{
++   static int file = -1;
++   char v[4];
++   DWORD n = GetEnvironmentVariableA("T20_GL_DIREKT", v, sizeof(v));
++
++   if (n == 1)
++      return v[0] == '1';
++   if (file < 0)
++      file = GetFileAttributesA("C:\\mali\\gl-direkt") != INVALID_FILE_ATTRIBUTES;
++   return file == 1;
++}
++
++static bool
++wgl_pan_make_surface(struct pipe_screen *screen, struct pipe_context *pipe,
++                     unsigned i, unsigned w, unsigned h)
++{
++   struct pipe_resource templat;
++   struct winsys_handle whandle;
++   unsigned pitch = (w * 4 + 63) & ~63u;
++
++   pipe_resource_reference(&wgl_pan_surf[i].copy, NULL);
++   memset(&templat, 0, sizeof(templat));
++   templat.target = PIPE_TEXTURE_2D;
++   templat.format = PIPE_FORMAT_B8G8R8X8_UNORM;
++   templat.width0 = w;
++   templat.height0 = h;
++   templat.depth0 = 1;
++   templat.array_size = 1;
++   templat.usage = PIPE_USAGE_DEFAULT;
++   templat.bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SHARED;
++
++   malikm_present_begin_create(NULL, w, h, pitch);
++   wgl_pan_surf[i].copy = screen->resource_create(screen, &templat);
++   wgl_pan_surf[i].allocation = malikm_shared_end();
++   if (!wgl_pan_surf[i].copy || !wgl_pan_surf[i].allocation)
++      return false;
++
++   /* Exported, so that Panfrost does not hand the buffer out again. */
++   memset(&whandle, 0, sizeof(whandle));
++   whandle.type = WINSYS_HANDLE_TYPE_FD;
++   if (!screen->resource_get_handle(screen, pipe, wgl_pan_surf[i].copy, &whandle, 0))
++      return false;
++   _close((int)(intptr_t)whandle.handle);
++   return whandle.stride == pitch;
++}
++
++static bool
++wgl_panfrost_present_direct(struct pipe_screen *screen, struct pipe_context *pipe,
++                            struct pipe_resource *res, HDC hDC)
++{
++   HWND window = WindowFromDC(hDC);
++   unsigned w = res->width0, h = res->height0, i;
++   struct pipe_fence_handle *fence = NULL;
++   struct pipe_blit_info blit;
++   long status = -1;
++   bool ok = false;
++
++   if (!window || wgl_pan_direct_broken)
++      return false;
++
++   AcquireSRWLockExclusive(&wgl_pan_surf_lock);
++   for (i = 0; i < WGL_PAN_SURFACES; i++)
++      if (wgl_pan_surf[i].window == window)
++         break;
++   if (i == WGL_PAN_SURFACES) {
++      i = wgl_pan_surf_next++ % WGL_PAN_SURFACES;
++      pipe_resource_reference(&wgl_pan_surf[i].copy, NULL);
++      wgl_pan_surf[i].window = window;
++   }
++   if (!wgl_pan_surf[i].copy || wgl_pan_surf[i].copy->width0 != w ||
++       wgl_pan_surf[i].copy->height0 != h) {
++      if (!wgl_pan_make_surface(screen, pipe, i, w, h))
++         goto out;
++   }
++
++   memset(&blit, 0, sizeof(blit));
++   blit.src.resource = res;
++   blit.src.format = res->format;
++   blit.src.box.width = w;
++   blit.src.box.height = h;
++   blit.src.box.depth = 1;
++   blit.dst = blit.src;
++   blit.dst.resource = wgl_pan_surf[i].copy;
++   blit.dst.format = wgl_pan_surf[i].copy->format;
++   blit.mask = PIPE_MASK_RGBA;
++   blit.filter = PIPE_TEX_FILTER_NEAREST;
++   pipe->blit(pipe, &blit);
++
++   /* The kernel's blt is the CPU's and does not queue behind the GPU. */
++   pipe->flush(pipe, &fence, 0);
++   if (fence) {
++      screen->fence_finish(screen, NULL, fence, OS_TIMEOUT_INFINITE);
++      screen->fence_reference(screen, &fence, NULL);
++   }
++   status = malikm_present_window(wgl_pan_surf[i].allocation, window, w, h);
++   ok = status >= 0;
++out:
++   if (!ok) {
++      fprintf(stderr, "wgl: direct present not possible (0x%08lx), using GDI\n",
++              (unsigned long)status);
++      pipe_resource_reference(&wgl_pan_surf[i].copy, NULL);
++      wgl_pan_surf[i].window = NULL;
++      wgl_pan_direct_broken = true;
++   }
++   ReleaseSRWLockExclusive(&wgl_pan_surf_lock);
++   return ok;
++}
++
++/*
+  * Present for Panfrost: read the colour buffer back and draw it into the
+  * window with GDI, as the software path does with its display target. The
+  * map waits for the GPU to finish the frame and resolves Panfrost's tiled or
+@@ -155,7 +288,10 @@
+       }
+    }
+ 
+-   const uint8_t *map = pipe_texture_map(pipe, res, 0, 0, PIPE_MAP_READ, 0, 0, w, h, &xfer);
++   const uint8_t *map = NULL;
++   if (!wgl_pan_direct_wanted() ||
++       !wgl_panfrost_present_direct(screen, pipe, res, hDC))
++      map = pipe_texture_map(pipe, res, 0, 0, PIPE_MAP_READ, 0, 0, w, h, &xfer);
+    if (map) {
+       const void *bits = map;
+       void *conv = NULL;
