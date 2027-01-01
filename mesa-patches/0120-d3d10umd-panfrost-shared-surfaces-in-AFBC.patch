@@ -1,0 +1,169 @@
+--- a/src/gallium/drivers/panfrost/pan_resource.c	2027-01-01 22:23:03.465916028 +0100
++++ b/src/gallium/drivers/panfrost/pan_resource.c	2027-01-01 22:23:03.484825011 +0100
+@@ -991,7 +991,10 @@
+       .array_size = pres->base.array_size,
+       .nr_samples = MAX2(pres->base.nr_samples, 1),
+       .nr_slices = pres->base.last_level + 1,
+-      .crc = panfrost_should_checksum(dev, pres),
++      /* The checksums of what is in a surface are one process's own: a
++       * compressed one that two processes write has none. */
++      .crc = panfrost_should_checksum(dev, pres) &&
++             !((pres->base.bind & PIPE_BIND_SHARED) && drm_is_afbc(chosen_mod)),
+    };
+ 
+    /* Update the compression rate with the correct value as we
+@@ -1277,7 +1280,14 @@
+       so->owns_label = true;
+    }
+ 
+-   if (drm_is_afbc(so->modifier)) {
++   /* The opener of a compressed shared surface (the d3d10 frontend): the
++    * memory holds the creator's picture, headers and all. */
++   const bool opened =
++      (template->flags & PIPE_RESOURCE_FLAG_DRV_PRIV) && drm_is_afbc(so->modifier);
++   if (opened)
++      BITSET_SET(so->valid.data, 0);
++
++   if (drm_is_afbc(so->modifier) && !opened) {
+       if (panfrost_resource_init_afbc_headers(so)) {
+          panfrost_resource_destroy(screen, &so->base);
+          return NULL;
+--- a/src/gallium/frontends/d3d10umd/Resource.cpp	2027-01-01 22:23:03.467477638 +0100
++++ b/src/gallium/frontends/d3d10umd/Resource.cpp	2027-01-01 22:23:13.636391044 +0100
+@@ -51,6 +51,7 @@
+ #include "util/box.h"
+ 
+ #include <io.h>
++#include <stdlib.h>
+ 
+ /* The bytes of a box of a resource, for the counters (below). */
+ static uint64_t countBytes(const struct pipe_resource *res, const struct pipe_box *box);
+@@ -222,6 +223,44 @@
+ }
+ 
+ 
++/*
++ * Shared surfaces in AFBC, the Mali's framebuffer compression. Off unless
++ * asked for (T20_AFBC=1 for one program, C:\mali\fenster-kompression for
++ * all): the kernel driver and GDI read and write some shared surfaces with
++ * the CPU, as rows of pixels. Only what the creator chose travels with the
++ * surface (SHARED_USAGE_AFBC), so an opener needs no switch of its own.
++ */
++#define SHARED_USAGE_AFBC 0x80000000u
++/* DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_BLOCK_SIZE_16x16 |
++ * AFBC_FORMAT_MOD_SPARSE), spelled out: drm_fourcc.h is the driver's. */
++#define SHARED_AFBC_MODIFIER 0x0800000000000041ull
++
++static bool
++SharedCompressionWanted(void)
++{
++   static int state = -1;
++
++   if (state < 0) {
++      const char *env = getenv("T20_AFBC");
++      if (env)
++         state = env[0] == '1';
++      else
++         state = GetFileAttributesA("C:\\mali\\fenster-kompression") != INVALID_FILE_ATTRIBUTES;
++   }
++   return state != 0;
++}
++
++static struct pipe_resource *
++CreateCompressed(struct pipe_screen *screen, const struct pipe_resource *templat)
++{
++   const uint64_t modifier = SHARED_AFBC_MODIFIER;
++
++   if (!screen->resource_create_with_modifiers)
++      return NULL;
++   return screen->resource_create_with_modifiers(screen, templat, &modifier, 1);
++}
++
++
+ bool
+ RotateByExchange(void)
+ {
+@@ -661,6 +700,7 @@
+     */
+    bool shared = (pCreateResource->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) != 0 &&
+                  templat.target != PIPE_BUFFER && !pCreateResource->pPrimaryDesc;
++   bool compressed = false;
+    if (shared) {
+       Device *pDevice = CastDevice(hDevice);
+       SharedResourceDesc desc;
+@@ -673,7 +713,23 @@
+        * Mali-G610, whose Panfrost uses AFBC; the G52's does not). Nor does
+        * the driver's per-process AFBC state travel with the surface. */
+       templat.bind |= PIPE_BIND_SHARED;
+-      if (!util_format_is_compressed(templat.format))
++      /* A plain render target that is sampled by others: not a swap chain's
++       * buffer (the kernel driver blts from those), nothing the CPU maps. */
++      compressed =
++         SharedCompressionWanted() && templat.target == PIPE_TEXTURE_2D &&
++         templat.last_level == 0 && templat.array_size == 1 && templat.nr_samples <= 1 &&
++         templat.width0 >= 64 && templat.height0 >= 64 &&
++         pCreateResource->Usage == D3D10_DDI_USAGE_DEFAULT && !pCreateResource->MapFlags &&
++         pCreateResource->MiscFlags == D3D10_DDI_RESOURCE_MISC_SHARED &&
++         (pCreateResource->BindFlags & D3D10_DDI_BIND_RENDER_TARGET) &&
++         !(pCreateResource->BindFlags & D3D10_DDI_BIND_PRESENT) &&
++         (templat.format == PIPE_FORMAT_B8G8R8A8_UNORM ||
++          templat.format == PIPE_FORMAT_B8G8R8X8_UNORM ||
++          templat.format == PIPE_FORMAT_B8G8R8A8_SRGB ||
++          templat.format == PIPE_FORMAT_B8G8R8X8_SRGB ||
++          templat.format == PIPE_FORMAT_R8G8B8A8_UNORM ||
++          templat.format == PIPE_FORMAT_R8G8B8A8_SRGB);
++      if (!compressed && !util_format_is_compressed(templat.format))
+          templat.bind |= PIPE_BIND_LINEAR;
+ 
+       memset(&desc, 0, sizeof desc);
+@@ -690,7 +746,7 @@
+       desc.NrSamples = templat.nr_samples;
+       desc.NrStorageSamples = templat.nr_storage_samples;
+       desc.Bind = templat.bind;
+-      desc.Usage = templat.usage;
++      desc.Usage = templat.usage | (compressed ? SHARED_USAGE_AFBC : 0);
+       desc.DxgiFormat = pCreateResource->Format;
+       desc.MipLevels = pCreateResource->MipLevels;
+ 
+@@ -725,7 +781,11 @@
+                                  pCreateResource->pPrimaryDesc->VidPnSourceId);
+    }
+ 
+-   pResource->resource = screen->resource_create(screen, &templat);
++   pResource->resource = compressed ? CreateCompressed(screen, &templat)
++                                    : screen->resource_create(screen, &templat);
++   if (compressed && getenv("T20_AFBC"))
++      fprintf(stderr, "mali: shared surface %ux%u %s\n", templat.width0, templat.height0,
++              pResource->resource ? "compressed" : "could not be compressed");
+ 
+    if (direct) {
+       Device *pDevice = CastDevice(hDevice);
+@@ -984,11 +1044,15 @@
+    templat.last_level = desc.LastLevel;
+    templat.nr_samples = desc.NrSamples;
+    templat.nr_storage_samples = desc.NrStorageSamples;
+-   /* Linear whatever the creator's description says (CreateResource). */
++   /* Linear whatever the creator's description says (CreateResource), but
++    * for a surface the creator compressed. */
++   const bool compressed = (desc.Usage & SHARED_USAGE_AFBC) != 0;
+    templat.bind       = desc.Bind | PIPE_BIND_SHARED;
+-   if (!util_format_is_compressed(templat.format))
++   if (compressed)
++      templat.flags |= PIPE_RESOURCE_FLAG_DRV_PRIV;
++   else if (!util_format_is_compressed(templat.format))
+       templat.bind |= PIPE_BIND_LINEAR;
+-   templat.usage      = (enum pipe_resource_usage)desc.Usage;
++   templat.usage      = (enum pipe_resource_usage)(desc.Usage & ~SHARED_USAGE_AFBC);
+ 
+    pResource->Format = (DXGI_FORMAT)desc.DxgiFormat;
+    pResource->MipLevels = desc.MipLevels;
+@@ -1008,7 +1072,8 @@
+     * opened for this device instead of a new one. */
+    d3d10_shared_begin_open(pDevice->hDevice, hRTResource.handle,
+                            (unsigned)pOpenResource->pOpenAllocationInfo[0].hAllocation);
+-   pResource->resource = screen->resource_create(screen, &templat);
++   pResource->resource = compressed ? CreateCompressed(screen, &templat)
++                                    : screen->resource_create(screen, &templat);
+    pResource->shared_allocation = d3d10_shared_end();
+    DebugPrintf("  opened: pipe resource %p on allocation 0x%x\n",
+                pResource->resource, pResource->shared_allocation);
