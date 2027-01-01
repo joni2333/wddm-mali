@@ -1,18 +1,18 @@
 --- a/src/gallium/drivers/panfrost/pan_resource.c	2027-01-01 22:23:03.465916028 +0100
-+++ b/src/gallium/drivers/panfrost/pan_resource.c	2027-01-01 22:23:03.484825011 +0100
++++ b/src/gallium/drivers/panfrost/pan_resource.c	2027-01-01 23:01:34.594830246 +0100
 @@ -991,7 +991,10 @@
        .array_size = pres->base.array_size,
        .nr_samples = MAX2(pres->base.nr_samples, 1),
        .nr_slices = pres->base.last_level + 1,
 -      .crc = panfrost_should_checksum(dev, pres),
-+      /* The checksums of what is in a surface are one process's own: a
-+       * compressed one that two processes write has none. */
++      /* The checksums of what is in a surface are one process's own: one
++       * that two processes write has none. */
 +      .crc = panfrost_should_checksum(dev, pres) &&
-+             !((pres->base.bind & PIPE_BIND_SHARED) && drm_is_afbc(chosen_mod)),
++             !(pres->base.bind & PIPE_BIND_SHARED),
     };
  
     /* Update the compression rate with the correct value as we
-@@ -1277,7 +1280,14 @@
+@@ -1277,7 +1280,20 @@
        so->owns_label = true;
     }
  
@@ -21,8 +21,14 @@
 +    * memory holds the creator's picture, headers and all. */
 +   const bool opened =
 +      (template->flags & PIPE_RESOURCE_FLAG_DRV_PRIV) && drm_is_afbc(so->modifier);
-+   if (opened)
-+      BITSET_SET(so->valid.data, 0);
++
++   /* Another process may have drawn into a shared surface: this one cannot
++    * know, so what is in it always counts. Taken as empty, a draw that
++    * covers part of a tile wrote zeros over the rest of it. */
++   if (template->bind & PIPE_BIND_SHARED) {
++      for (unsigned l = 0; l <= template->last_level; l++)
++         BITSET_SET(so->valid.data, l);
++   }
 +
 +   if (drm_is_afbc(so->modifier) && !opened) {
        if (panfrost_resource_init_afbc_headers(so)) {
