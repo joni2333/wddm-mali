@@ -3224,18 +3224,30 @@ malikm_present_read(unsigned allocation, unsigned long long bytes)
          struct wbo *bo = &wbo[i];
          MW_ESCAPE_CPU_READ_DATA d;
 
-         if (bo->h != allocation || !bo->present || bytes > bo->size)
+         if (bo->h != allocation || !bo->present)
             continue;
+         if (bytes > bo->size) {
+            fprintf(stderr, "read-back: buffer too small (%llu of %llu bytes)\n",
+                    bytes, (unsigned long long)bo->size);
+            break;
+         }
          if (!bo->cpu)
             bo->cpu = w_lock(bo->h);
-         if (!bo->cpu)
+         if (!bo->cpu) {
+            fprintf(stderr, "read-back: allocation 0x%x could not be locked\n", allocation);
             break;
+         }
          memset(&d, 0, sizeof(d));
          d.Code = MW_ESCAPE_CPU_READ;
          d.GpuVa = bo->va;
          d.Size = bytes;
-         if (w_escape(&d, sizeof(d)) >= 0 && d.Done)
+         NTSTATUS st = w_escape(&d, sizeof(d));
+         if (st >= 0 && d.Done == 1)
             ret = bo->cpu;
+         else
+            fprintf(stderr, "read-back: kernel said 0x%08lx, reason %u (va 0x%llx, %llu of %llu bytes)\n",
+                    (unsigned long)st, (unsigned)d.Done, (unsigned long long)bo->va,
+                    bytes, (unsigned long long)bo->size);
          break;
       }
    }
