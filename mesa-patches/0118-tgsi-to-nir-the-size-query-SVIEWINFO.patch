@@ -1,0 +1,116 @@
+From: T20 port <noreply@localhost>
+Subject: [PATCH] tgsi_to_nir: the size query SVIEWINFO (Direct3D resinfo)
+
+d3d10umd turns resinfo into SVIEWINFO, which tgsi_to_nir did not know: it
+printed "unknown TGSI opcode" and called abort(), taking the program with it.
+Seen in the Windows Camera app, in a shader of msvproc.dll, when the camera is
+switched. Also answer zero instead of reading a null pointer when the slot
+asked about has nothing bound.
+
+---
+diff --git a/src/gallium/auxiliary/nir/tgsi_to_nir.c b/src/gallium/auxiliary/nir/tgsi_to_nir.c
+--- a/src/gallium/auxiliary/nir/tgsi_to_nir.c
++++ b/src/gallium/auxiliary/nir/tgsi_to_nir.c
+@@ -1760,6 +1760,67 @@
+    return access;
+ }
+ 
++/* SVIEWINFO dst, lod.x, sview -- Direct3D's resinfo: width, height or layers,
++ * depth or layers, and the number of mip levels of a sampler view. */
++static nir_def *
++ttn_sviewinfo(struct ttn_compile *c, nir_def **src)
++{
++   nir_builder *b = &c->build;
++   struct tgsi_full_instruction *tgsi_inst = &c->token->FullInstruction;
++
++   assert(tgsi_inst->Src[1].Register.File == TGSI_FILE_SAMPLER_VIEW);
++   unsigned sview = tgsi_inst->Src[1].Register.Index;
++   bool declared = sview < c->num_samp_types;
++   unsigned target = declared ? c->sview_targets[sview] : TGSI_TEXTURE_2D;
++   nir_alu_type type = declared ? c->samp_types[sview] : nir_type_float32;
++
++   enum glsl_sampler_dim dim;
++   bool is_shadow, is_array;
++   get_texture_info(target, &dim, &is_shadow, &is_array);
++   /* only these have mip levels and a level to ask for */
++   bool mipped = dim != GLSL_SAMPLER_DIM_BUF && dim != GLSL_SAMPLER_DIM_MS &&
++                 dim != GLSL_SAMPLER_DIM_RECT;
++
++   nir_variable *var = get_sampler_var(c, sview, dim, is_shadow, is_array,
++                                       base_type_for_alu_type(type),
++                                       nir_texop_txs);
++   nir_deref_instr *deref = nir_build_deref_var(b, var);
++
++   nir_tex_instr *txs = nir_tex_instr_create(b->shader, mipped ? 2 : 1);
++   txs->op = nir_texop_txs;
++   txs->dest_type = nir_type_uint32;
++   txs->can_speculate = true;
++   txs->sampler_dim = dim;
++   txs->is_shadow = is_shadow;
++   txs->is_array = is_array;
++   txs->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &deref->def);
++   if (mipped)
++      txs->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod,
++                                        ttn_channel(b, src[0], X));
++   nir_def_init(&txs->instr, &txs->def, nir_tex_instr_dest_size(txs), 32);
++   nir_builder_instr_insert(b, &txs->instr);
++
++   nir_def *levels;
++   if (mipped) {
++      nir_tex_instr *qlv = nir_tex_instr_create(b->shader, 1);
++      qlv->op = nir_texop_query_levels;
++      qlv->dest_type = nir_type_uint32;
++      qlv->can_speculate = true;
++      qlv->sampler_dim = dim;
++      qlv->is_shadow = is_shadow;
++      qlv->is_array = is_array;
++      qlv->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &deref->def);
++      nir_def_init(&qlv->instr, &qlv->def, 1, 32);
++      nir_builder_instr_insert(b, &qlv->instr);
++      levels = &qlv->def;
++   } else {
++      levels = nir_imm_int(b, 1);
++   }
++
++   return nir_vector_insert_imm(b, nir_pad_vector_imm_int(b, &txs->def, 0, 4),
++                                levels, 3);
++}
++
+ static nir_def *
+ ttn_mem(struct ttn_compile *c, nir_def **src)
+ {
+@@ -2222,6 +2283,10 @@
+       dst = ttn_txq(c, src);
+       break;
+ 
++   case TGSI_OPCODE_SVIEWINFO:
++      dst = ttn_sviewinfo(c, src);
++      break;
++
+    case TGSI_OPCODE_LOAD:
+    case TGSI_OPCODE_STORE:
+       dst = ttn_mem(c, src);
+diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.c b/src/gallium/drivers/panfrost/pan_cmdstream.c
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -1157,10 +1157,19 @@
+    unsigned texidx = PAN_SYSVAL_ID_TO_TXS_TEX_IDX(sysvalid);
+    unsigned dim = PAN_SYSVAL_ID_TO_TXS_DIM(sysvalid);
+    bool is_array = PAN_SYSVAL_ID_TO_TXS_IS_ARRAY(sysvalid);
+-   struct pipe_sampler_view *tex = &ctx->sampler_views[st][texidx]->base;
++   struct panfrost_sampler_view *view = ctx->sampler_views[st][texidx];
+ 
+    assert(dim);
+ 
++   /* Direct3D lets a shader ask for the size of a slot with nothing bound:
++    * the answer is zero. */
++   if (!view) {
++      memset(uniform, 0, sizeof(*uniform));
++      return;
++   }
++
++   struct pipe_sampler_view *tex = &view->base;
++
+    if (tex->target == PIPE_BUFFER) {
+       assert(dim == 1);
+       unsigned buf_size = tex->u.buf.size / util_format_get_blocksize(tex->format);
