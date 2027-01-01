@@ -3232,6 +3232,20 @@ malikm_present_window(unsigned allocation, void *hwnd, unsigned w, unsigned h)
       p.SubRectCnt = 1;
       p.pSrcSubRects = &r;
       p.Flags.Blt = 1;
+      /* Which form dxgkrnl takes is not settled yet (the first one without
+       * the two rect flags answered 0xC01E0342): T20_GL_VARIANTE picks
+       * bit 0 = rects marked valid, bit 1 = the device instead of the
+       * context. */
+      {
+         char v[4];
+         unsigned form = 1;
+
+         if (GetEnvironmentVariableA("T20_GL_VARIANTE", v, sizeof(v)) == 1)
+            form = (unsigned)(v[0] - '0');
+         p.Flags.DstRectValid = p.Flags.SrcRectValid = form & 1;
+         if (form & 2)
+            p.hDevice = wdevice;
+      }
       ret = (long)kmt.Present(&p);
    }
    wunlock();
