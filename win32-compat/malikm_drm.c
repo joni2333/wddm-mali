@@ -972,7 +972,7 @@ static struct {
    /* A CPU event per submission (optional): see w_render_inner */
    KMT_FN SignalSynchronizationObject2;
    /* OpenGL's window present (optional): malikm_present_window */
-   KMT_FN Present;
+  
 } kmt;
 
 struct wbo {
@@ -2992,9 +2992,9 @@ malikm_primary_begin_create(void *hRTDevice, void *hRTResource, unsigned w, unsi
  * size and pitch, as it is for the allocation the read-back path presents
  * from, and MW_ALLOC_CACHED has VidMm back it with cached pages, which the
  * kernel reads at memory speed. It belongs to no runtime resource and goes
- * away at its GEM_CLOSE. Nothing may map it in user mode: the CPU's caches
- * are not coherent with what the GPU writes, and only maliwddm invalidates
- * them.
+ * away at its GEM_CLOSE. The CPU's caches are not coherent with what the GPU
+ * writes and only maliwddm invalidates them: user mode reads it only through
+ * malikm_present_read, which asks for that.
  */
 void
 malikm_present_begin_create(void *hRTDevice, unsigned w, unsigned h, unsigned pitch)
@@ -3208,45 +3208,36 @@ malikm_shared_end(void)
    return ret;
 }
 
-/* Put a present surface (malikm_present_begin_create) into a window through
- * the kernel, for a process without a Direct3D runtime: maliwddm blts it, as
- * for a Direct3D program's blt present, and the CPU reads it nowhere in user
- * mode. The GPU must have finished writing it. The NTSTATUS of the present. */
-long
-malikm_present_window(unsigned allocation, void *hwnd, unsigned w, unsigned h)
+/* A present surface's pixels for a reader in this process, on cached pages.
+ * The GPU must have finished writing it. The kernel cleans and invalidates
+ * the CPU's caches for it (MW_ESCAPE_CPU_READ; a program may not); NULL
+ * with a KMD that does not know that, or without a mapping. */
+const void *
+malikm_present_read(unsigned allocation, unsigned long long bytes)
 {
-   long ret = (long)0xC00000BB;  /* STATUS_NOT_SUPPORTED */
+   const void *ret = NULL;
 
    wlock(__func__);
    wselect(&wdevs[0]);
-   if (wddm > 0 && !ddi.on && kmt.Present && allocation) {
-      RECT r = {0, 0, (LONG)w, (LONG)h};
-      D3DKMT_PRESENT p;
+   if (wddm > 0 && !ddi.on && allocation) {
+      for (uint32_t i = 0; i < wbo_cap; i++) {
+         struct wbo *bo = &wbo[i];
+         MW_ESCAPE_CPU_READ_DATA d;
 
-      memset(&p, 0, sizeof(p));
-      p.hContext = wcontext;
-      p.hWindow = (HWND)hwnd;
-      p.hSource = allocation;
-      p.SrcRect = r;
-      p.DstRect = r;
-      p.SubRectCnt = 1;
-      p.pSrcSubRects = &r;
-      p.Flags.Blt = 1;
-      /* Which form dxgkrnl takes is not settled yet (the first one without
-       * the two rect flags answered 0xC01E0342): T20_GL_VARIANTE picks
-       * bit 0 = rects marked valid, bit 1 = the device instead of the
-       * context. */
-      {
-         char v[4];
-         unsigned form = 1;
-
-         if (GetEnvironmentVariableA("T20_GL_VARIANTE", v, sizeof(v)) == 1)
-            form = (unsigned)(v[0] - '0');
-         p.Flags.DstRectValid = p.Flags.SrcRectValid = form & 1;
-         if (form & 2)
-            p.hDevice = wdevice;
+         if (bo->h != allocation || !bo->present || bytes > bo->size)
+            continue;
+         if (!bo->cpu)
+            bo->cpu = w_lock(bo->h);
+         if (!bo->cpu)
+            break;
+         memset(&d, 0, sizeof(d));
+         d.Code = MW_ESCAPE_CPU_READ;
+         d.GpuVa = bo->va;
+         d.Size = bytes;
+         if (w_escape(&d, sizeof(d)) >= 0 && d.Done)
+            ret = bo->cpu;
+         break;
       }
-      ret = (long)kmt.Present(&p);
    }
    wunlock();
    return ret;
