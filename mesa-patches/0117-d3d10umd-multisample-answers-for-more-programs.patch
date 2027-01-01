@@ -1,0 +1,12 @@
+--- a/src/gallium/frontends/d3d10umd/Adapter.cpp	2027-01-01 18:07:21.931506800 +0100
++++ b/src/gallium/frontends/d3d10umd/Adapter.cpp	2027-01-01 18:07:21.947027122 +0100
+@@ -189,6 +189,9 @@
+ {
+    static const char *const names[] = {
+       "msedge.exe", "chrome.exe", "msedgewebview2.exe", "d3dprobe.exe",
++      "steamwebhelper.exe", "firefox.exe", "Discord.exe", "DiscordCanary.exe",
++      "DiscordPTB.exe", "Spotify.exe", "Code.exe", "slack.exe", "Signal.exe",
++      "Obsidian.exe", "Element.exe", "GitHubDesktop.exe", "Notion.exe",
+    };
+    char path[MAX_PATH];
+    DWORD n = GetModuleFileNameA(NULL, path, sizeof path);
