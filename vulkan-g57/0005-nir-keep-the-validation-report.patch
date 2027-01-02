@@ -1,0 +1,56 @@
+diff --git a/src/compiler/nir/nir_validate.c b/src/compiler/nir/nir_validate.c
+index 706ed75..d9c990f 100644
+--- a/src/compiler/nir/nir_validate.c
++++ b/src/compiler/nir/nir_validate.c
+@@ -30,6 +30,9 @@
+ #include "util/hash_table.h"
+ #include "util/simple_mtx.h"
+ #include "nir.h"
++#ifdef _WIN32
++#include <process.h>
++#endif
+ #include "nir_xfb_info.h"
+ 
+ /*
+@@ -2438,24 +2441,34 @@ dump_errors(validate_state *state, const char *when)
+     */
+    simple_mtx_lock(&fail_dump_mutex);
+ 
++   FILE *out = stderr;
++#ifdef _WIN32
++   /* A game's stderr goes nowhere: keep the report next to the other notes. */
++   char path[96];
++   snprintf(path, sizeof(path), "C:\\mali\\log\\nir-%d-assert.txt", _getpid());
++   FILE *file = fopen(path, "a");
++   if (file)
++      out = file;
++#endif
++
+    if (when) {
+-      fprintf(stderr, "NIR validation failed %s\n", when);
+-      fprintf(stderr, "%d errors:\n", _mesa_hash_table_num_entries(errors));
++      fprintf(out, "NIR validation failed %s\n", when);
++      fprintf(out, "%d errors:\n", _mesa_hash_table_num_entries(errors));
+    } else {
+-      fprintf(stderr, "NIR validation failed with %d errors:\n",
++      fprintf(out, "NIR validation failed with %d errors:\n",
+               _mesa_hash_table_num_entries(errors));
+    }
+ 
+-   nir_print_shader_annotated(state->shader, stderr, errors);
++   nir_print_shader_annotated(state->shader, out, errors);
+ 
+    if (_mesa_hash_table_num_entries(errors) > 0) {
+-      fprintf(stderr, "%d additional errors:\n",
++      fprintf(out, "%d additional errors:\n",
+               _mesa_hash_table_num_entries(errors));
+       hash_table_foreach(errors, entry) {
+-         fprintf(stderr, "%s\n", (char *)entry->data);
++         fprintf(out, "%s\n", (char *)entry->data);
+       }
+    }
+-   fflush(stderr);
++   fflush(out);
+ 
+    simple_mtx_unlock(&fail_dump_mutex);
+ 
