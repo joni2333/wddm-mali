@@ -158,6 +158,10 @@ typedef struct vdec_target {
  * cached after the first call. */
 int vdec_available(void);
 
+/* 1 when the decoder is the MT6789's (t20video.sys opens in this process,
+ * t20/): H.264 only, every picture copied, no KMD setting involved. */
+int vdec_t20(void);
+
 /* 1 when 10-bit decoders (vdec_options.ten_bit) can be made: the decoder
  * is the RK3588's VDPU381 (HEVC, VP9; AV1 when vdec_codec_available says
  * its AV1 decoder is there too). The RK3576's VDPU383 writes 10 bit in

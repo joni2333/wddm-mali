@@ -80,6 +80,9 @@
 #define VDEC_NV15_NEON 1
 #endif
 #include "vdpu383/lib/vpu981_av1.h"
+#ifdef _WIN32
+#include "t20/vdec_t20.h"
+#endif
 
 #define VDEC_MAX_SURFACES   128         /* DXVA Index7Bits */
 #define VDEC_MIN_STREAM     (4u << 20)
@@ -109,6 +112,9 @@ typedef struct vdec_import {
 
 struct vdec {
     vdec_codec codec;
+#ifdef _WIN32
+    t20_dec *t20;               /* MT6789: t20video.sys does the work (t20/), the rest here is unused */
+#endif
     vdec_options opt;
     unsigned max_w, max_h;
     unsigned width, height, hor, ver;
@@ -557,8 +563,19 @@ static void fake_ip(void)
     g_stats.ip = g_ip;
 }
 
+int vdec_t20(void)
+{
+#ifdef _WIN32
+    return t20_present();
+#else
+    return 0;
+#endif
+}
+
 int vdec_available(void)
 {
+    if (vdec_t20())
+        return 1;
 #ifdef _WIN32
     AcquireSRWLockExclusive(&g_lock);
 #endif
@@ -629,6 +646,8 @@ int vdec_available(void)
 
 int vdec_ten_bit_possible(void)
 {
+    if (vdec_t20())
+        return 0;
     return vdec_available() && g_ip == 381;
 }
 
@@ -740,6 +759,8 @@ int vdec_picture_to_p010(const vdec_picture *pic, uint8_t *dst, unsigned dst_str
 
 int vdec_codec_available(vdec_codec codec)
 {
+    if (vdec_t20())
+        return codec == VDEC_CODEC_H264;
     int ok;
 
     if (!vdec_available())
@@ -1163,7 +1184,7 @@ void vdec_forget(uint64_t token)
 
 int vdec_zero_copy_possible(void)
 {
-    return vdec_available() && g_can_import && g_zc_env != 0;
+    return !vdec_t20() && vdec_available() && g_can_import && g_zc_env != 0;
 }
 
 void vdec_set_target(vdec *d, const vdec_target *t)
@@ -1665,6 +1686,24 @@ vdec *vdec_create(vdec_codec codec, unsigned width, unsigned height, const vdec_
         set_err(err, errlen, "codec %u not known", (unsigned)codec, 0);
         return NULL;
     }
+#ifdef _WIN32
+    if (vdec_t20()) {
+        if (codec != VDEC_CODEC_H264) {
+            set_err(err, errlen, "codec %u: the MT6789 backend has H.264 only", (unsigned)codec, 0);
+            return NULL;
+        }
+        d = (vdec *)calloc(1, sizeof *d);
+        if (!d)
+            return NULL;
+        d->codec = codec;
+        d->t20 = t20_create(width, height, err, errlen);
+        if (!d->t20) {
+            free(d);
+            return NULL;
+        }
+        return d;
+    }
+#endif
     if (!vdec_available()) {
         set_err(err, errlen, "no VDPU383 device (\\\\.\\VDPU383 did not open)", 0, 0);
         return NULL;
@@ -1837,6 +1876,13 @@ void vdec_destroy(vdec *d)
 {
     if (!d)
         return;
+#ifdef _WIN32
+    if (d->t20) {
+        t20_destroy(d->t20);
+        free(d);
+        return;
+    }
+#endif
     async_drain(d);
     prof_report(d);
     free_surfaces(d);
@@ -2096,6 +2142,26 @@ int vdec_h264_decode(vdec *d, const V383_DXVA_PicParams_H264 *pp,
     V383_RegFile rf;
     unsigned idx, i, need, rc, w, h, fmo;
 
+#ifdef _WIN32
+    if (d && d->t20) {
+        unsigned us = 0;
+
+        if (!pp || !bitstream || !bitstream_len) {
+            set_err(err, errlen, "nothing to decode", 0, 0);
+            return -1;
+        }
+        memset(out, 0, sizeof *out);
+        if (t20_decode(d->t20, pp, qm, bitstream, bitstream_len, &out->data, &out->stride, &out->luma_rows,
+                       &out->width, &out->height, &us, err, errlen)) {
+            g_stats.errors++;
+            return -1;
+        }
+        out->format = VDEC_FMT_NV12;
+        g_stats.pictures++;
+        g_stats.hw_us_total += us;
+        return 0;
+    }
+#endif
     prof_enter(d);
     if (check_codec(d, VDEC_CODEC_H264, err, errlen))
         goto fail;

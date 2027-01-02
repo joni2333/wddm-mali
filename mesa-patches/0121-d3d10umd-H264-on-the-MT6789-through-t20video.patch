@@ -1,0 +1,46 @@
+diff --git a/src/gallium/frontends/d3d10umd/Video.cpp b/src/gallium/frontends/d3d10umd/Video.cpp
+index 634d9e1..ef019c4 100644
+--- a/src/gallium/frontends/d3d10umd/Video.cpp
++++ b/src/gallium/frontends/d3d10umd/Video.cpp
+@@ -134,6 +134,17 @@ VideoEffective(unsigned setting)
+    };
+    unsigned level = setting & 0xFF;
+ 
++   /* MT6789: the decoder is t20video.sys and the KMD knows nothing of it.
++    * Players and browsers only, H.264, copied pictures. */
++   if (level == 0 && vdec_t20()) {
++      static const char *const apps[] = {
++         "firefox.exe", "chrome.exe", "msedge.exe", "msedgewebview2.exe", "brave.exe",
++         "Discord.exe", "DiscordPTB.exe", "DiscordCanary.exe", "Microsoft.Media.Player.exe",
++      };
++      g_video_codecs = 1u << VDEC_CODEC_H264;
++      g_video_zero_copy = false;
++      return ProcessIs(apps, ARRAYSIZE(apps)) || ProcessIs(players, ARRAYSIZE(players)) ? 2 : 0;
++   }
+    if (level == 0 || level > 3)
+       return 0;
+    g_video_codecs = (setting >> 8) & VIDEO_CODECS_ALL;
+@@ -400,7 +411,8 @@ VideoGetVideoDecoderConfigCount(D3D10DDI_HDEVICE hDevice, const D3D11_1DDI_VIDEO
+                                 UINT *pCount)
+ {
+    *pCount = DescSupported(CastDevice(hDevice), &pDesc->Guid, pDesc->OutputFormat) &&
+-             pDesc->SampleWidth <= VIDEO_MAX_WIDTH && pDesc->SampleHeight <= VIDEO_MAX_HEIGHT ? 1 : 0;
++             pDesc->SampleWidth <= (vdec_t20() ? 1920u : VIDEO_MAX_WIDTH) &&
++             pDesc->SampleHeight <= (vdec_t20() ? 1088u : VIDEO_MAX_HEIGHT) ? 1 : 0;
+ }
+ 
+ static VOID APIENTRY
+diff --git a/src/gallium/frontends/d3d10umd/meson.build b/src/gallium/frontends/d3d10umd/meson.build
+index e147df6..0bfe4d8 100644
+--- a/src/gallium/frontends/d3d10umd/meson.build
++++ b/src/gallium/frontends/d3d10umd/meson.build
+@@ -32,6 +32,9 @@ libd3d10umd = static_library(
+     # wddm-mali-g52's video/ (mesa.yml copies it here): the VDPU383
+     # backend and its register builder.
+     'video/vdec.c',
++    'video/t20/vdec_t20.c',
++    'video/t20/dxva_t20.c',
++    'video/t20/h264.c',
+     'video/vdpu383/lib/vdpu383_h264.c',
+     'video/vdpu383/lib/vdpu383_cabac.c',
+     'video/vdpu383/lib/vdpu383_hevc.c',
