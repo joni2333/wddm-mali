@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: GPL-2.0
+name: Vulkan symbols
+
+# Names for the addresses of a crash in malivk_<arch>.dll, from the symbols
+# of the run that built it.
+on:
+  push:
+    paths:
+      - '.github/workflows/vulkan-symbols.yml'
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  symbols:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: vulkan-g57-x64
+          run-id: 53278323024
+          github-token: ${{ github.token }}
+      - name: Symbolize
+        shell: pwsh
+        run: |
+          Copy-Item malivk_x64.pdb vulkan_panfrost.pdb
+          $s = (Get-ChildItem 'C:\Program Files\Microsoft Visual Studio\2022' -Recurse -Filter llvm-symbolizer.exe | Where-Object FullName -match 'x64' | Select-Object -First 1).FullName
+          if (-not $s) { $s = (Get-Command llvm-symbolizer).Source }
+          $out = foreach ($a in '0x6bd0db 0x18e50e0 0xfdade2 0x6bca29 0x652154 0xd12448 0x1bd9f 0x100940 0x16ff2d8 0xb8fd1c 0xfa3ee 0x56c641 0x572e8c 0xe12da8 0xf74e10 0x571b66'.Split(' ')) {
+            $q = '0x{0:x}' -f ([Convert]::ToInt64($a, 16) - 1)
+            $r = @(& $s --obj=malivk_x64.dll --relative-address $q) | Where-Object { $_ }
+            "$a  $(($r -join ' | ') -replace '[A-Z]:[\\/].*?mesa[\\/]', '')"
+          }
+          $out
+          Write-Host "::notice title=symbols::$(($out -join '%0A'))"
