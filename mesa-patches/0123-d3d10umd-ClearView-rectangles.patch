@@ -1,0 +1,113 @@
+d3d10umd: ClearView with rectangles
+
+ANGLE clears parts of its texture atlases with ClearView on the D3D11.1
+interface; rectangles were left uncleared, so browsers that got that
+interface drew new text over old.
+
+diff --git a/src/gallium/frontends/d3d10umd/D3D11.cpp b/src/gallium/frontends/d3d10umd/D3D11.cpp
+--- a/src/gallium/frontends/d3d10umd/D3D11.cpp
++++ b/src/gallium/frontends/d3d10umd/D3D11.cpp
+@@ -480,15 +480,14 @@
+ 
+ static VOID APIENTRY
+ ClearView11(D3D10DDI_HDEVICE hDevice, D3D11DDI_HANDLETYPE viewType, VOID *hView,
+-            const FLOAT Color[4], const D3D10_DDI_RECT *, UINT NumRects)
++            const FLOAT Color[4], const D3D10_DDI_RECT *pRects, UINT NumRects)
+ {
+-   /* A whole render target view only; rectangles and the other view
+-    * kinds are left alone (logged). */
+-   if (viewType == D3D10DDI_HT_RENDERTARGETVIEW && NumRects == 0) {
++   /* Render target views, whole or in rectangles; the other view kinds are
++    * left alone (logged). */
++   if (viewType == D3D10DDI_HT_RENDERTARGETVIEW) {
+       D3D10DDI_HRENDERTARGETVIEW h;
+-      FLOAT c[4] = { Color[0], Color[1], Color[2], Color[3] };
+       h.pDrvPrivate = hView;
+-      ClearRenderTargetView(hDevice, h, c);
++      ClearRenderTargetViewRects(hDevice, h, Color, pRects, NumRects);
+       return;
+    }
+    DebugPrintf("ClearView11: view type %u with %u rectangles not cleared\n",
+diff --git a/src/gallium/frontends/d3d10umd/OutputMerger.cpp b/src/gallium/frontends/d3d10umd/OutputMerger.cpp
+--- a/src/gallium/frontends/d3d10umd/OutputMerger.cpp
++++ b/src/gallium/frontends/d3d10umd/OutputMerger.cpp
+@@ -215,10 +215,9 @@
+  * ----------------------------------------------------------------------
+  */
+ 
+-void APIENTRY
+-ClearRenderTargetView(D3D10DDI_HDEVICE hDevice,                      // IN
+-                      D3D10DDI_HRENDERTARGETVIEW hRenderTargetView,  // IN
+-                      FLOAT pColorRGBA[4])                           // IN
++static void
++ClearRenderTarget(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRENDERTARGETVIEW hRenderTargetView,
++                  const FLOAT pColorRGBA[4], const D3D10_DDI_RECT *pRects, UINT NumRects)
+ {
+    LOG_ENTRYPOINT();
+ 
+@@ -278,16 +277,45 @@
+    }
+ 
+    ForEachClearLayer(pipe, surface, [&](struct pipe_surface *one) {
+-      pipe->clear_render_target(pipe,
+-                                one,
+-                                &clear_color,
+-                                0, 0,
+-                                pipe_surface_width(one),
+-                                pipe_surface_height(one),
+-                                true);
++      const LONG width = pipe_surface_width(one);
++      const LONG height = pipe_surface_height(one);
++
++      if (!NumRects) {
++         pipe->clear_render_target(pipe, one, &clear_color, 0, 0, width, height, true);
++         return;
++      }
++      for (UINT i = 0; i < NumRects; i++) {
++         LONG left = pRects[i].left > 0 ? pRects[i].left : 0;
++         LONG top = pRects[i].top > 0 ? pRects[i].top : 0;
++         LONG right = pRects[i].right < width ? pRects[i].right : width;
++         LONG bottom = pRects[i].bottom < height ? pRects[i].bottom : height;
++
++         if (right > left && bottom > top)
++            pipe->clear_render_target(pipe, one, &clear_color, left, top,
++                                      right - left, bottom - top, true);
++      }
+    });
+ }
+ 
++void APIENTRY
++ClearRenderTargetView(D3D10DDI_HDEVICE hDevice,                      // IN
++                      D3D10DDI_HRENDERTARGETVIEW hRenderTargetView,  // IN
++                      FLOAT pColorRGBA[4])                           // IN
++{
++   ClearRenderTarget(hDevice, hRenderTargetView, pColorRGBA, NULL, 0);
++}
++
++/* ClearView (D3D11.1) on a render target view: ANGLE clears parts of its
++ * texture atlases with it. No rectangles means the whole view. */
++void
++ClearRenderTargetViewRects(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRENDERTARGETVIEW hRenderTargetView,
++                           const FLOAT Color[4], const D3D10_DDI_RECT *pRects, UINT NumRects)
++{
++   if (NumRects && !pRects)
++      return;
++   ClearRenderTarget(hDevice, hRenderTargetView, Color, pRects, NumRects);
++}
++
+ 
+ /*
+  * ----------------------------------------------------------------------
+diff --git a/src/gallium/frontends/d3d10umd/OutputMerger.h b/src/gallium/frontends/d3d10umd/OutputMerger.h
+--- a/src/gallium/frontends/d3d10umd/OutputMerger.h
++++ b/src/gallium/frontends/d3d10umd/OutputMerger.h
+@@ -47,6 +47,9 @@
+ 
+ void APIENTRY DestroyRenderTargetView(D3D10DDI_HDEVICE hDevice,
+                              D3D10DDI_HRENDERTARGETVIEW hRenderTargetView);
++void
++ClearRenderTargetViewRects(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRENDERTARGETVIEW hRenderTargetView,
++                           const FLOAT Color[4], const D3D10_DDI_RECT *pRects, UINT NumRects);
+ 
+ void APIENTRY ClearRenderTargetView(D3D10DDI_HDEVICE hDevice,
+                            D3D10DDI_HRENDERTARGETVIEW hRenderTargetView,
