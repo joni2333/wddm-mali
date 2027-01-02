@@ -111,6 +111,18 @@ typedef char mw_csf_command_size[(sizeof(MW_CSF_COMMAND) == 2 * sizeof(MW_COMMAN
 #define MW_ESCAPE_VDEC_CALL     10      /* the decoder's calls through maliwddm: video/vdec_kmd.h */
 #define MW_ESCAPE_CSF           11      /* the Mali-G610 (CSF) backend, below */
 
+/* A program is about to read, through its own cached mapping, what the GPU
+ * wrote into a MW_ALLOC_CACHED allocation: clean and invalidate the CPU's
+ * caches for it. User mode may not do that on Windows (dc civac faults).
+ * The allocation is named by its GPU address. */
+#define MW_ESCAPE_CPU_READ      0x52443254u     /* 'T2DR' */
+typedef struct _MW_ESCAPE_CPU_READ_DATA {
+    mw_u32 Code;                        /* MW_ESCAPE_CPU_READ */
+    mw_u32 Done;                        /* out: allocations done */
+    mw_u64 GpuVa;                       /* in */
+    mw_u64 Size;                        /* in: bytes from the start */
+} MW_ESCAPE_CPU_READ_DATA;
+
 /*
  * MW_ESCAPE_CSF: what the Panthor uAPI needs of the KMD besides allocations
  * and renders (docs/G610-M4.md). Refused by a KMD on a job-manager GPU.

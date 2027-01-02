@@ -16,6 +16,10 @@ Patches, applied in order:
 | `0001` | Windows build of the Panfrost compiler and libraries, ported from `mesa-patches/` |
 | `0002` | PanVK on Windows, ported from `mesa-patches/vulkan/` |
 | `0003` | The emulated kernel driver as a G57, for the test on the build runner |
+| `0004` | Varying flags as unsigned bitfields (MSVC reads signed enum bitfields) |
+| `0005` | The NIR validation report in `C:\mali\log` |
+| `0006` | Geometry shader lowering: the else value before its `if` |
+| `0007` | Present: frames read from cached pages instead of write-combined memory |
 
 `clc-stubs/` stands in for the shader compilers on Windows: a Linux job
 compiles the shaders, the Windows job copies them.

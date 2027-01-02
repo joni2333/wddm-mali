@@ -1,0 +1,148 @@
+diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
+index 6d08cf5..6e4a0cd 100644
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -22,6 +22,13 @@
+  */
+ 
+ #include "wsi_common_private.h"
++#ifdef _WIN32
++#include <string.h>
++/* win32-compat/malikm_drm.c */
++void malikm_present_begin_create(void *hRTDevice, unsigned w, unsigned h, unsigned pitch);
++unsigned malikm_shared_end(void);
++const void *malikm_present_read(unsigned allocation, unsigned long long bytes);
++#endif
+ #include "wsi_common_entrypoints.h"
+ #include "util/u_debug.h"
+ #include "util/macros.h"
+@@ -3269,6 +3276,34 @@ wsi_create_buffer_blit_context(const struct wsi_swapchain *chain,
+       __vk_append_struct(&buf_mem_info, &memory_export_info);
+    }
+ 
++#ifdef _WIN32
++   /* The CPU reads every frame out of this buffer. From the driver's ordinary
++    * write-combined memory that takes longer than drawing it, so ask the
++    * libdrm shim for cached pages: the GPU copies into them and the kernel
++    * invalidates the CPU's caches before each read (wsi_common_win32.cpp).
++    * T20_VK_KOPIE=alt keeps the old way. */
++   const char *copy = getenv("T20_VK_KOPIE");
++   if (wsi->sw && !sw_host_ptr && !handle_types &&
++       !(copy && !strcmp(copy, "alt"))) {
++      malikm_present_begin_create(NULL, info->create.extent.width,
++                                  info->create.extent.height,
++                                  info->linear_stride);
++      result = wsi->AllocateMemory(chain->device, &buf_mem_info,
++                                   &chain->alloc, &image->blit.memory);
++      unsigned allocation = malikm_shared_end();
++      if (result != VK_SUCCESS)
++         return result;
++      if (allocation && malikm_present_read(allocation, info->linear_size)) {
++         image->blit.cached = allocation;
++         image->blit.cached_size = info->linear_size;
++      } else if (allocation) {
++         /* a KMD that cannot invalidate: cached pages would show old pixels */
++         wsi->FreeMemory(chain->device, image->blit.memory, &chain->alloc);
++         image->blit.memory = VK_NULL_HANDLE;
++      }
++   }
++   if (image->blit.memory == VK_NULL_HANDLE)
++#endif
+    result = wsi->AllocateMemory(chain->device, &buf_mem_info,
+                                 &chain->alloc, &image->blit.memory);
+    if (result != VK_SUCCESS)
+diff --git a/src/vulkan/wsi/wsi_common_private.h b/src/vulkan/wsi/wsi_common_private.h
+index 715962e..e25d3dd 100644
+--- a/src/vulkan/wsi/wsi_common_private.h
++++ b/src/vulkan/wsi/wsi_common_private.h
+@@ -171,6 +171,9 @@ struct wsi_image {
+        * with the compositor instead of being mapped via vkMapMemory locally.
+        */
+       bool to_foreign_queue;
++      /* Windows: the allocation of a blit buffer on cached pages, or 0. */
++      unsigned cached;
++      unsigned long long cached_size;
+    } blit;
+    /* Whether or not the image has been acquired
+     * on the CPU side via acquire_next_image.
+diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win32.cpp
+index 0622857..8a673bb 100644
+--- a/src/vulkan/wsi/wsi_common_win32.cpp
++++ b/src/vulkan/wsi/wsi_common_win32.cpp
+@@ -47,6 +47,11 @@
+ #endif
+ 
+ struct wsi_win32;
++struct wsi_win32_swapchain;
++
++extern "C" const void *malikm_present_read(unsigned allocation, unsigned long long bytes);
++static void wsi_win32_note_present(struct wsi_win32_swapchain *chain, bool cached,
++                                   LARGE_INTEGER t0, LARGE_INTEGER t1, LARGE_INTEGER t2);
+ 
+ struct wsi_win32 {
+    struct wsi_interface                     base;
+@@ -823,6 +828,38 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
+    return VK_SUCCESS;
+ }
+ 
++/* What a frame costs on its way to the window, averaged over 200 frames, in
++ * C:\mali\log\vk-<pid>-bild.txt. */
++static void
++wsi_win32_note_present(struct wsi_win32_swapchain *chain, bool cached,
++                       LARGE_INTEGER t0, LARGE_INTEGER t1, LARGE_INTEGER t2)
++{
++   static LONGLONG copy, draw;
++   static unsigned frames;
++
++   copy += t1.QuadPart - t0.QuadPart;
++   draw += t2.QuadPart - t1.QuadPart;
++   if (++frames < 200)
++      return;
++
++   LARGE_INTEGER f;
++   QueryPerformanceFrequency(&f);
++   char path[128];
++   snprintf(path, sizeof(path), "C:\\mali\\log\\vk-%lu-bild.txt",
++            (unsigned long)GetCurrentProcessId());
++   FILE *out = fopen(path, "a");
++   if (out) {
++      fprintf(out, "%ux%u %s: kopieren %.1f ms, zeichnen %.1f ms je Bild\n",
++              chain->extent.width, chain->extent.height,
++              cached ? "schnell" : "alt",
++              copy * 1000.0 / f.QuadPart / frames,
++              draw * 1000.0 / f.QuadPart / frames);
++      fclose(out);
++   }
++   copy = draw = 0;
++   frames = 0;
++}
++
+ static VkResult
+ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
+                         uint32_t image_index,
+@@ -838,6 +875,13 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
+    if (chain->dxgi)
+       return wsi_win32_queue_present_dxgi(chain, image, damage);
+ 
++   LARGE_INTEGER t0, t1, t2;
++   QueryPerformanceCounter(&t0);
++   if (image->base.blit.cached &&
++       !malikm_present_read(image->base.blit.cached,
++                            image->base.blit.cached_size))
++      chain->status = VK_ERROR_SURFACE_LOST_KHR;
++
+    char *ptr = (char *)image->base.cpu_map;
+    char *dptr = (char *)image->sw.ppvBits;
+ 
+@@ -846,8 +890,11 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
+       dptr += image->sw.bmp_row_pitch;
+       ptr += image->base.row_pitches[0];
+    }
++   QueryPerformanceCounter(&t1);
+    if (!StretchBlt(chain->chain_dc, 0, 0, chain->extent.width, chain->extent.height, image->sw.dc, 0, 0, chain->extent.width, chain->extent.height, SRCCOPY))
+       chain->status = VK_ERROR_MEMORY_MAP_FAILED;
++   QueryPerformanceCounter(&t2);
++   wsi_win32_note_present(chain, image->base.blit.cached != 0, t0, t1, t2);
+ 
+    wsi_win32_set_image_idle(chain, image);
+ 
