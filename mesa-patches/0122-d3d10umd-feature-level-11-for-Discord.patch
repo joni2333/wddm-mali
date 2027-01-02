@@ -1,0 +1,17 @@
+d3d10umd: UmdReportFL11 in the GPU process of Discord too
+
+Discord is Chromium: its D3D11 video decoder refuses a device below
+feature level 11_0. Applies only where UmdReportFL11 is 1.
+
+diff --git a/src/gallium/frontends/d3d10umd/Adapter.cpp b/src/gallium/frontends/d3d10umd/Adapter.cpp
+index 4dc8876..acd0958 100644
+--- a/src/gallium/frontends/d3d10umd/Adapter.cpp
++++ b/src/gallium/frontends/d3d10umd/Adapter.cpp
+@@ -232,6 +232,7 @@ IsChromiumGpuProcess(void)
+ {
+    static const char *const names[] = {
+       "msedge.exe", "chrome.exe", "msedgewebview2.exe",
++      "Discord.exe", "DiscordPTB.exe", "DiscordCanary.exe",
+    };
+    char path[MAX_PATH];
+    DWORD n = GetModuleFileNameA(NULL, path, sizeof path);
