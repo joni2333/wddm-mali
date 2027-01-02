@@ -14,7 +14,22 @@ struct t20_dec {
     T20DXVA dxva;
     unsigned char *in, *mm21, *nv12;
     size_t pic;                                        /* bytes of one decoder picture */
+    int used;                                          /* has been asked to decode */
 };
+
+/* The driver takes one session. Chromium makes the decoder for a video's coded
+ * size while the one for its display size still exists, so a decoder of this
+ * process that never decoded gives its session up to the next one. */
+static SRWLOCK lock = SRWLOCK_INIT;
+static t20_dec *holder;
+
+static void drop(t20_dec *d)                           /* lock held */
+{
+    if (d->dev != INVALID_HANDLE_VALUE) CloseHandle(d->dev);
+    d->dev = INVALID_HANDLE_VALUE;
+    d->mbw = d->mbh = 0;
+    if (holder == d) holder = NULL;
+}
 
 static HANDLE open_device(void)
 {
@@ -37,7 +52,7 @@ int t20_present(void)
     }
     return present;
 }
-/* a session for pictures of mbw x mbh macroblocks; NULL or what failed */
+/* a session for pictures of mbw x mbh macroblocks; NULL or what failed; lock held */
 static const char *session(t20_dec *d, unsigned mbw, unsigned mbh, char *err, size_t errlen)
 {
     VOPEN o;
@@ -47,13 +62,14 @@ static const char *session(t20_dec *d, unsigned mbw, unsigned mbh, char *err, si
 
     if (d->dev != INVALID_HANDLE_VALUE && d->mbw == mbw && d->mbh == mbh) return NULL;
     if (!mbw || !mbh || mbw > 120 || mbh > 68) { snprintf(err, errlen, "%ux%u is more than the decoder takes", w, h); return err; }
+    if (holder && holder != d && !holder->used) drop(holder);
     if (d->dev == INVALID_HANDLE_VALUE) d->dev = open_device();
     if (d->dev == INVALID_HANDLE_VALUE) { snprintf(err, errlen, "T20Video cannot be opened (error %lu)", GetLastError()); return err; }
     o.w = w; o.h = h; o.slots = VMAXSLOTS;
     d->mbw = d->mbh = 0;
     if (!DeviceIoControl(d->dev, IOCTL_V_OPEN, &o, sizeof o, &res, sizeof res, &done, NULL) || res.err) {
         snprintf(err, errlen, res.err == 99 ? "the decoder is in use by another video" : "the decoder did not open (error %u)", res.err);
-        CloseHandle(d->dev); d->dev = INVALID_HANDLE_VALUE;
+        drop(d);
         return err;
     }
     free(d->mm21); free(d->nv12);
@@ -62,6 +78,7 @@ static const char *session(t20_dec *d, unsigned mbw, unsigned mbh, char *err, si
     d->nv12 = (unsigned char *)malloc((size_t)w * h * 3 / 2);
     if (!d->mm21 || !d->nv12) { snprintf(err, errlen, "no memory for the picture"); return err; }
     d->mbw = mbw; d->mbh = mbh;
+    holder = d;
     t20_dxva_init(&d->dxva);
     return NULL;
 }
@@ -72,13 +89,19 @@ t20_dec *t20_create(unsigned width, unsigned height, char *err, size_t errlen)
     d->dev = INVALID_HANDLE_VALUE;
     d->in = (unsigned char *)malloc(sizeof(VJOB) + VMAXDATA);
     /* claimed now, so that a second video falls back to software instead of staying black */
-    if (!d->in || session(d, (width + 15) / 16, (height + 15) / 16, err, errlen)) { t20_destroy(d); return NULL; }
+    if (!d->in) { t20_destroy(d); return NULL; }
+    AcquireSRWLockExclusive(&lock);
+    const char *e = session(d, (width + 15) / 16, (height + 15) / 16, err, errlen);
+    ReleaseSRWLockExclusive(&lock);
+    if (e) { t20_destroy(d); return NULL; }
     return d;
 }
 void t20_destroy(t20_dec *d)
 {
     if (!d) return;
-    if (d->dev != INVALID_HANDLE_VALUE) CloseHandle(d->dev);
+    AcquireSRWLockExclusive(&lock);
+    drop(d);
+    ReleaseSRWLockExclusive(&lock);
     free(d->in); free(d->mm21); free(d->nv12); free(d);
 }
 int t20_decode(t20_dec *d, const V383_DXVA_PicParams_H264 *pp, const V383_DXVA_Qmatrix_H264 *qm,
@@ -91,7 +114,11 @@ int t20_decode(t20_dec *d, const V383_DXVA_PicParams_H264 *pp, const V383_DXVA_Q
     const char *e;
     unsigned w, h, slot;
 
-    if (session(d, pp->wFrameWidthInMbsMinus1 + 1u, pp->wFrameHeightInMbsMinus1 + 1u, err, errlen)) return -1;
+    AcquireSRWLockExclusive(&lock);
+    d->used = 1;                                       /* from here on nobody takes the session away */
+    e = session(d, pp->wFrameWidthInMbsMinus1 + 1u, pp->wFrameHeightInMbsMinus1 + 1u, err, errlen);
+    ReleaseSRWLockExclusive(&lock);
+    if (e) return -1;
     w = d->mbw * 16; h = d->mbh * 16;
     e = t20_dxva_job(&d->dxva, pp, qm, bits, len, &job, d->in + sizeof job);
     if (e) { snprintf(err, errlen, "%s", e); return -1; }
