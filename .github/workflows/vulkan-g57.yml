@@ -90,9 +90,19 @@ jobs:
           - arch: arm64
             os: windows-11-arm
             llvm: ARM64
+            pyarch: arm64
+            vcvars: arm64
           - arch: x64
             os: windows-2022
             llvm: x64
+            pyarch: x64
+            vcvars: x64
+          # 32-bit programs (most DirectX 9 games through DXVK).
+          - arch: x86
+            os: windows-2022
+            llvm: x64
+            pyarch: x64
+            vcvars: amd64_x86
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -102,7 +112,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-          architecture: ${{ matrix.arch }}
+          architecture: ${{ matrix.pyarch }}
       - name: Build tools
         shell: pwsh
         run: |
@@ -116,7 +126,7 @@ jobs:
           "LIBPAN_PREBUILT=$pwd\shaders" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
       - uses: ilammy/msvc-dev-cmd@v1
         with:
-          arch: ${{ matrix.arch }}
+          arch: ${{ matrix.vcvars }}
       - name: Source
         shell: pwsh
         run: |
@@ -144,9 +154,23 @@ jobs:
         run: |
           $cc = Join-Path $env:VCINSTALLDIR 'Tools\Llvm\${{ matrix.llvm }}\bin\clang-cl.exe'
           $c = $cc -replace '\\', '/'
-          Set-Content -Encoding ascii native.ini "[binaries]`nc = '$c'`ncpp = '$c'`n"
+          $flags = ''
+          if ('${{ matrix.arch }}' -eq 'x86') {
+            # As in mesa.yml: clang-cl.cfg makes clang-cl itself target x86.
+            Set-Content -Encoding ascii (Join-Path (Split-Path $cc) 'clang-cl.cfg') '-m32'
+            $t = (& $cc --version) -join "`n"
+            if ($t -notmatch 'Target: i[3-6]86') { Write-Host $t; throw 'clang-cl still targets 64-bit' }
+            Set-Content -Encoding ascii cross.ini ("[binaries]`nc = '$c'`ncpp = '$c'`n" +
+              "[properties]`nneeds_exe_wrapper = false`n" +
+              "[host_machine]`nsystem = 'windows'`ncpu_family = 'x86'`ncpu = 'i686'`nendian = 'little'`n")
+            $mfile = @('--cross-file', 'cross.ini')
+            $flags = '-m32 /arch:SSE2 '
+          } else {
+            Set-Content -Encoding ascii native.ini "[binaries]`nc = '$c'`ncpp = '$c'`n"
+            $mfile = @('--native-file', 'native.ini')
+          }
           & $cc --version
-          meson setup build mesa --backend=ninja --native-file native.ini `
+          meson setup build mesa --backend=ninja @mfile `
             -Dbuildtype=debugoptimized -Db_vscrt=mt -Dzlib:default_library=static `
             -Dplatforms=windows '-Dgallium-drivers=' -Dmesa-clc=system `
             '-Dvulkan-drivers=panfrost' -Dllvm=disabled `
@@ -154,7 +178,7 @@ jobs:
             -Degl=disabled -Dglx=disabled -Dgbm=disabled `
             '-Dvideo-codecs=' -Dmicrosoft-clc=disabled -Dspirv-to-dxil=false `
             -Dzstd=disabled -Dshader-cache=disabled -Dbuild-tests=false `
-            '-Dc_args=-DHAVE_FUNC_ATTRIBUTE_PACKED -D_wassert=mali_wassert' '-Dcpp_args=-DHAVE_FUNC_ATTRIBUTE_PACKED -D_wassert=mali_wassert' 2>&1 | Tee-Object meson.log
+            "-Dc_args=${flags}-DHAVE_FUNC_ATTRIBUTE_PACKED -D_wassert=mali_wassert" "-Dcpp_args=${flags}-DHAVE_FUNC_ATTRIBUTE_PACKED -D_wassert=mali_wassert" 2>&1 | Tee-Object meson.log
           if ($LASTEXITCODE) {
             $e = @(Get-Content meson.log | Select-Object -Last 30) -join '%0A'
             Write-Host "::error title=meson setup::$e"
@@ -189,7 +213,7 @@ jobs:
             if (-not ($ex -contains $n)) { Write-Host "::error::$n is not exported"; exit 1 }
           }
           $api = (Get-Content mesa\include\vulkan\vulkan_core.h | Select-String '#define VK_HEADER_VERSION (\d+)').Matches[0].Groups[1].Value
-          $m = [ordered]@{ file_format_version = '1.0.1'; ICD = [ordered]@{ library_path = '.\malivk_${{ matrix.arch }}.dll'; library_arch = '64'; api_version = "1.4.$api" } }
+          $m = [ordered]@{ file_format_version = '1.0.1'; ICD = [ordered]@{ library_path = '.\malivk_${{ matrix.arch }}.dll'; library_arch = $(if ('${{ matrix.arch }}' -eq 'x86') { '32' } else { '64' }); api_version = "1.4.$api" } }
           $m | ConvertTo-Json | Set-Content -Encoding ascii out\malivk_${{ matrix.arch }}.json
           cl /nologo /EHsc /O2 /MT /I mesa\include tools\windows\vkprobe.cpp /Fe:out\vkprobe_${{ matrix.arch }}.exe
           if ($LASTEXITCODE) { Write-Host '::error::vkprobe build failed'; exit 1 }
@@ -230,13 +254,13 @@ jobs:
 
   # One download with both, without the debug symbols.
   package:
-    name: Package (ARM64 and x64)
+    name: Package (ARM64, x64 and x86)
     needs: icd
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: vulkan-g57-{arm64,x64}
+          pattern: vulkan-g57-{arm64,x64,x86}
           merge-multiple: true
           path: pack
       - run: |
