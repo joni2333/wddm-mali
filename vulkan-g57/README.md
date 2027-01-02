@@ -19,7 +19,7 @@ Patches, applied in order:
 | `0004` | Varying flags as unsigned bitfields (MSVC reads signed enum bitfields) |
 | `0005` | The NIR validation report in `C:\mali\log` |
 | `0006` | Geometry shader lowering: the else value before its `if` |
-| `0007` | Present: frames read from cached pages instead of write-combined memory |
+| `0007` | Present: frames read from cached pages, only with `T20_VK_KOPIE=neu` (slower so far) |
 
 `clc-stubs/` stands in for the shader compilers on Windows: a Linux job
 compiles the shaders, the Windows job copies them.
