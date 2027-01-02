@@ -1,0 +1,93 @@
+diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.c b/src/gallium/drivers/panfrost/pan_cmdstream.c
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -3470,7 +3470,7 @@
+ 
+    ctx->active_prim = info->mode;
+ 
+-   if ((ctx->dirty & PAN_DIRTY_RASTERIZER) ||
++   if ((ctx->dirty & (PAN_DIRTY_RASTERIZER | PAN_DIRTY_BLEND)) ||
+        (prev_prim != new_prim)) {
+       panfrost_update_shader_variant(ctx, MESA_SHADER_FRAGMENT);
+    }
+diff --git a/src/gallium/drivers/panfrost/pan_context.h b/src/gallium/drivers/panfrost/pan_context.h
+--- a/src/gallium/drivers/panfrost/pan_context.h
++++ b/src/gallium/drivers/panfrost/pan_context.h
+@@ -369,6 +369,10 @@
+ 
+    bool line_smooth;
+ 
++   /* The blend state uses SRC1 factors and the shader has its second source
++    * in colour output 1, as shaders that arrive as TGSI do. */
++   bool dual_source;
++
+    /* The VS varying layout determines how the FS is compiled (LD_VAR vs
+     * LD_VAR_BUF and byte offsets). Include the full layout in the key so
+     * the disk cache and in-memory variant cache correctly distinguish FS
+diff --git a/src/gallium/drivers/panfrost/pan_shader.c b/src/gallium/drivers/panfrost/pan_shader.c
+--- a/src/gallium/drivers/panfrost/pan_shader.c
++++ b/src/gallium/drivers/panfrost/pan_shader.c
+@@ -10,7 +10,9 @@
+ #include "pan_shader.h"
+ #include "nir/tgsi_to_nir.h"
+ #include "pan_tgsi_fixups.h"
++#include "gallium/auxiliary/util/u_dual_blend.h"
+ #include "util/u_memory.h"
++#include "pan_blend_cso.h"
+ #include "util/u_prim.h"
+ #include "nir_builder.h"
+ #include "nir_serialize.h"
+@@ -95,6 +97,28 @@
+    return true;
+ }
+ 
++/* TGSI cannot say that colour output 1 is the second blend source, and
++ * tgsi_to_nir() makes it the second render target.  Whether it is meant that
++ * way is known from the blend state. */
++static bool
++lower_output_1_to_dual_source(nir_builder *b, nir_intrinsic_instr *intrin,
++                              void *data)
++{
++   if (intrin->intrinsic != nir_intrinsic_store_output)
++      return false;
++
++   nir_io_semantics sem = nir_intrinsic_io_semantics(intrin);
++
++   if (sem.location != FRAG_RESULT_DATA1)
++      return false;
++
++   sem.location = FRAG_RESULT_DATA0;
++   sem.dual_source_blend_index = 1;
++   nir_intrinsic_set_io_semantics(intrin, sem);
++
++   return true;
++}
++
+ static void
+ panfrost_shader_compile(struct panfrost_screen *screen, const nir_shader *ir,
+                         struct util_debug_callback *dbg,
+@@ -167,6 +191,12 @@
+          NIR_PASS(_, s, nir_lower_alu);
+       }
+ 
++      if (key->fs.dual_source) {
++         NIR_PASS(_, s, nir_shader_intrinsics_pass,
++                  lower_output_1_to_dual_source, nir_metadata_all, NULL);
++         nir_shader_gather_info(s, nir_shader_get_entrypoint(s));
++      }
++
+       NIR_PASS(_, s, nir_shader_intrinsics_pass,
+                lower_sample_mask_writes, nir_metadata_control_flow, NULL);
+ 
+@@ -351,6 +381,11 @@
+          key->line_smooth = rast->line_smooth;
+    }
+ 
++   if (ctx->blend &&
++       (nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DATA1)) &&
++       util_blend_state_is_dual(&ctx->blend->base, 0))
++      key->dual_source = true;
++
+    if (!key->clip_plane_enable)
+       key->vs_varying_layout = uncompiled->vs_varying_layout;
+ 
