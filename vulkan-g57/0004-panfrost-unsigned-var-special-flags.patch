@@ -1,0 +1,22 @@
+panfrost: unsigned bitfields for the var_special flags
+
+With the MSVC ABI an enum bitfield is signed: FRAG_W (2) and sample
+locations 2 and 3 read back negative, and the compiler stopped in
+bi_varying_name_from_nir.
+
+---
+diff --git a/src/panfrost/compiler/pan_nir.h b/src/panfrost/compiler/pan_nir.h
+index 46e8def..66222ef 100644
+--- a/src/panfrost/compiler/pan_nir.h
++++ b/src/panfrost/compiler/pan_nir.h
+@@ -336,8 +336,8 @@ enum pan_bi_varying_name {
+ PRAGMA_DIAGNOSTIC_PUSH
+ PRAGMA_DIAGNOSTIC_ERROR(-Wpadded)
+ struct pan_bi_var_special_flags {
+-   enum pan_bi_varying_name name : 2;
+-   enum pan_bi_sample_loc sample_loc : 2;
++   unsigned name : 2;       /* enum pan_bi_varying_name */
++   unsigned sample_loc : 2; /* enum pan_bi_sample_loc */
+    unsigned _pad : 28;
+ };
+ PRAGMA_DIAGNOSTIC_POP
