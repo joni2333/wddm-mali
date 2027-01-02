@@ -25,10 +25,10 @@ index 6d08cf5..6e4a0cd 100644
 +    * write-combined memory that takes longer than drawing it, so ask the
 +    * libdrm shim for cached pages: the GPU copies into them and the kernel
 +    * invalidates the CPU's caches before each read (wsi_common_win32.cpp).
-+    * T20_VK_KOPIE=neu tries it: slower so far. */
++    * T20_VK_KOPIE=alt keeps the old way. */
 +   const char *copy = getenv("T20_VK_KOPIE");
 +   if (wsi->sw && !sw_host_ptr && !handle_types &&
-+       copy && !strcmp(copy, "neu")) {
++       !(copy && !strcmp(copy, "alt"))) {
 +      malikm_present_begin_create(NULL, info->create.extent.width,
 +                                  info->create.extent.height,
 +                                  info->linear_stride);
