@@ -1,0 +1,52 @@
+diff --git a/src/panfrost/vulkan/jm/panvk_v9_cmd_draw.c b/src/panfrost/vulkan/jm/panvk_v9_cmd_draw.c
+index fa3edb9..f9c64fb 100644
+--- a/src/panfrost/vulkan/jm/panvk_v9_cmd_draw.c
++++ b/src/panfrost/vulkan/jm/panvk_v9_cmd_draw.c
+@@ -46,6 +46,8 @@
+ 
+ #include "poly/geometry.h"
+ #include "poly/tessellator.h"
++#include <stdlib.h>
++#include <string.h>
+ #include "util/log.h"
+ #include "vk_format.h"
+ #include "vk_meta.h"
+@@ -567,6 +569,15 @@ build_zsd(struct panvk_cmd_buffer *cmdbuf, uint64_t *zsd_gpu)
+    return VK_SUCCESS;
+ }
+ 
++/* Test switches for block artefacts, by name in T20_PAN: "nofpk" turns forward
++ * pixel kill off, "latez" tests depth and stencil after the shader. */
++static bool
++t20_pan(const char *name)
++{
++   const char *v = getenv("T20_PAN");
++   return v && strstr(v, name);
++}
++
+ /* DCD flags 0 and 1; v9 has no flags 2, its read/write masks come from the blend descriptors. */
+ static void
+ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
+@@ -635,6 +646,10 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
+                                     cmdbuf->state.gfx.cb.info.needs_shader) &&
+                                    (dyns->ms.rasterization_samples > 1);
+          cfg.shader_modifies_coverage = shader_modifies_coverage;
++         if (t20_pan("latez")) {
++            cfg.pixel_kill_operation = MALI_PIXEL_KILL_FORCE_LATE;
++            cfg.zs_update_operation = MALI_PIXEL_KILL_FORCE_LATE;
++         }
+       } else {
+          cfg.allow_forward_pixel_to_kill = true;
+          cfg.allow_forward_pixel_to_be_killed = true;
+@@ -644,6 +659,11 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
+          cfg.overdraw_alpha1 = true;
+       }
+ 
++      if (t20_pan("nofpk")) {
++         cfg.allow_forward_pixel_to_kill = false;
++         cfg.allow_forward_pixel_to_be_killed = false;
++      }
++
+       if (rs->line.mode == VK_LINE_RASTERIZATION_MODE_BRESENHAM)
+          cfg.aligned_line_ends = true;
+ 
