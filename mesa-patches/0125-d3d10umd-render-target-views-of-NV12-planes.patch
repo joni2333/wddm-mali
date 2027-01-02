@@ -1,0 +1,92 @@
+d3d10umd: render target views of NV12 planes
+
+An RTV of an NV12 texture ignored which plane its format names, so the
+chroma of a photo (Windows Camera) was drawn over the top of the luma and
+the chroma rows stayed zero. The view is now of the plane alias.
+
+---
+--- a/src/gallium/frontends/d3d10umd/OutputMerger.cpp
++++ b/src/gallium/frontends/d3d10umd/OutputMerger.cpp
+@@ -33,6 +33,7 @@
+ 
+ #include "OutputMerger.h"
+ #include "State.h"
++#include "VideoProcessor.h"
+ 
+ #include "Debug.h"
+ #include "Format.h"
+@@ -84,6 +85,29 @@
+    LOG_ENTRYPOINT();
+ 
+    struct pipe_resource *resource = CastPipeResource(pCreateRenderTargetView->hDrvResource);
++
++   /* NV12 and P010: the view's format names the plane, luma (R8, R16) or
++    * chroma (R8G8, R16G16). The chroma rows lie below the luma rows in one
++    * texture, so the view is of the plane's alias; a view of the texture
++    * itself would put the chroma on top of the luma. */
++   Resource *pNv12 = CastResource(pCreateRenderTargetView->hDrvResource);
++   if (pNv12 && pNv12->nv12) {
++      const DXGI_FORMAT f0 = pNv12->p010 ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
++      const DXGI_FORMAT f1 = pNv12->p010 ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R8G8_UNORM;
++      const int plane = pCreateRenderTargetView->Format == f0 ? 0 :
++                        pCreateRenderTargetView->Format == f1 ? 1 : -1;
++      if (plane < 0 || !VideoNv12CreatePlanes(CastDevice(hDevice), pNv12) || !pNv12->nv12_alias) {
++         DebugPrintf("%s: NV12 render target view as format %u: not offered\n", __func__,
++                     (unsigned)pCreateRenderTargetView->Format);
++         CastRenderTargetView(hRenderTargetView)->surface.texture = NULL;
++         CastRenderTargetView(hRenderTargetView)->owner = NULL;
++         SetError(hDevice, plane < 0 ? E_INVALIDARG : E_OUTOFMEMORY);
++         return;
++      }
++      pNv12->nv12_rendered = true;
++      resource = pNv12->nv12_plane[plane];
++   }
++
+    RenderTargetView *pRTView = CastRenderTargetView(hRenderTargetView);
+ 
+    pRTView->owner = NULL;
+--- a/src/gallium/frontends/d3d10umd/Resource.cpp
++++ b/src/gallium/frontends/d3d10umd/Resource.cpp
+@@ -688,8 +688,11 @@
+     * stays so: the export below fixes the modifier). With shader resource
+     * binding it is linear too, so that its plane views can be aliases of
+     * its memory (VideoNv12CreatePlanes). */
+-   if (nv12_zc || (nv12 && (pCreateResource->BindFlags & D3D10_DDI_BIND_SHADER_RESOURCE)))
++   if (nv12_zc || (nv12 && (pCreateResource->BindFlags &
++                            (D3D10_DDI_BIND_SHADER_RESOURCE | D3D10_DDI_BIND_RENDER_TARGET))))
+       templat.bind |= PIPE_BIND_LINEAR;
++   if (nv12 && (pCreateResource->BindFlags & D3D10_DDI_BIND_RENDER_TARGET))
++      templat.bind |= PIPE_BIND_RENDER_TARGET;
+ 
+    /*
+     * A shared resource is rendered here and sampled in another process, so
+@@ -1547,6 +1550,8 @@
+ 
+          if (pDstResource->nv12)
+             VideoNv12BeforeWrite(pipe, pDstResource, layer);
++         if (pSrcResource->nv12 && pSrcResource->nv12_rendered)
++            VideoNv12BeforeWrite(pipe, pSrcResource, layer);
+ 	 if (compatible) {
+             pipe->resource_copy_region(pipe,
+                                        dst_resource, level,
+@@ -1642,6 +1647,8 @@
+     * the same area are half as many, below the luma (CreateResource). */
+    if (pDstResource->nv12)
+       VideoNv12BeforeWrite(pipe, pDstResource, DstZ + dst_layer);
++   if (pSrcResource->nv12 && pSrcResource->nv12_rendered)
++      VideoNv12BeforeWrite(pipe, pSrcResource, src_layer);
+    if (pSrcResource->nv12 && pDstResource->nv12 && pSrcBox) {
+       struct pipe_box uv = src_box;
+       uv.y = pSrcResource->nv12_luma_height + src_box.y / 2;
+--- a/src/gallium/frontends/d3d10umd/State.h
++++ b/src/gallium/frontends/d3d10umd/State.h
+@@ -396,6 +396,9 @@
+    /* The planes are aliases of the texture's memory (resource_alias):
+     * nothing to keep in step, nv12_stale stays NULL. */
+    bool nv12_alias;
++   /* A render target view of a plane exists: reads of the texture wait for
++    * the draws into the aliases. */
++   bool nv12_rendered;
+    uint8_t *nv12_stale;
+    unsigned nv12_stale_count;
+    struct Device *nv12_device;
